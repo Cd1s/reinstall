@@ -125,6 +125,66 @@ def assess(r):
     notes.append('EFI CurrentEL, timer, boot MPIDR and GICR affinity still need firmware verification.')
     return notes
 
+
+def efi_info(base=Path('/sys/firmware/efi/efivars')):
+    # Return only flags. Never emit boot labels, paths, device IDs or variable contents.
+    suffix='-8be4df61-93ca-11d2-aa0d-00e098032b8c'
+    result={'secure_boot':None,'setup_mode':None,'shell_label_seen':None,
+            'boot_entries_read':0,'boot_next_present':None}
+    for name,key in [('SecureBoot','secure_boot'),('SetupMode','setup_mode')]:
+        try:
+            data=(base/(name+suffix)).read_bytes()
+            if len(data)==5 and data[4] in (0,1):
+                result[key]=bool(data[4])
+        except OSError:
+            pass
+    try:
+        files=list(base.iterdir())
+    except OSError:
+        return result
+    if files:
+        result['boot_next_present']=any(p.name=='BootNext'+suffix for p in files)
+    for p in files:
+        if not re.fullmatch(r'Boot[0-9A-Fa-f]{4}'+suffix,p.name):
+            continue
+        try:
+            with p.open('rb') as f:
+                label=f.read(1034)[10:].decode('utf-16-le',errors='ignore').split('\0')[0]
+        except OSError:
+            continue
+        if label:
+            result['boot_entries_read']+=1
+            result['shell_label_seen']=bool(result['shell_label_seen'] or 'shell' in label.lower())
+    return result
+
+def ecam(data):
+    if (len(data)<44 or data[:4]!=b'MCFG' or num(data,4)!=len(data)
+            or (len(data)-44)%16 or sum(data)%256):
+        raise ValueError('invalid MCFG')
+    return [dict(base=hex(num(data,i,8)),segment=num(data,i+8,2),
+                 buses=[data[i+10],data[i+11]]) for i in range(44,len(data),16)]
+
+def extra():
+    try:
+        windows=ecam(Path('/sys/firmware/acpi/tables/MCFG').read_bytes())
+    except (OSError,ValueError):
+        windows=None
+    devices=[]
+    for dev in sorted(Path('/sys/bus/pci/devices').glob('*')):
+        if read(dev/'vendor')!='0x1af4':
+            continue
+        types=sorted({(p/'driver').resolve().name for p in dev.glob('virtio*') if (p/'driver').is_symlink()})
+        devices.append(dict(bdf=dev.name,device=read(dev/'device'),drivers=types))
+    ranges=[]
+    for line in read('/proc/iomem').splitlines():
+        m=re.fullmatch(r'([0-9a-f]+)-([0-9a-f]+) : System RAM',line)
+        if m and int(m[2],16)>int(m[1],16):
+            ranges.append([hex(int(m[1],16)),hex(int(m[2],16))])
+    return dict(efi=efi_info(),pci_ecam=windows,virtio_pci=devices,
+                guest_ram_ranges_inclusive=ranges or None,
+                granule_16k='in use' if platform.machine() in ('aarch64','arm64') and os.sysconf('SC_PAGE_SIZE')==16384 else 'unknown',
+                serial_console_active=any(n.startswith(('ttyAMA','ttyS','hvc')) for n in read('/sys/class/tty/console/active').split()) or None)
+
 def probe():
     log,status=kernel_lines()
     def drivers(bus):
@@ -135,6 +195,7 @@ def probe():
            cpu_count=os.cpu_count(),efi_current_el='unmeasured')
     for name in ('APIC','SPCR','FACP','GTDT'):
         r[name]=table(name)
+    r.update(extra())
     r['assessment']=assess(r)
     return r
 
@@ -164,6 +225,7 @@ def test():
     assert decode('FACP',make('FACP',bytearray(129)+bytes([3,0])))['psci']=='HVC'
     assert decode('SPCR',make('SPCR',bytearray(58)))['uart']=='0x0'
     assert decode('GTDT',make('GTDT',bytearray(68)))['virtual_irq']==0
+    assert ecam(make('MCFG',bytearray(44)+bytes(8)+bytes([0,0,0,255])+bytes(4)))[0]['buses']==[0,255]
     print('Self-test passed (synthetic tables and logs only)')
 
 if __name__=='__main__':
