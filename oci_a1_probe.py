@@ -51,8 +51,55 @@ def table(name):
         return dict(unavailable=type(err).__name__)
 
 def boot_el(log):
+    if 'CPUs started in inconsistent modes' in log:
+        return 'inconsistent'
     levels=set(re.findall(r'All CPU\(s\) started at (EL[12])\b',log))
-    return levels.pop() if len(levels)==1 else 'unknown'
+    return levels.pop() if len(levels)==1 else ('inconsistent' if levels else 'unknown')
+
+def kernel_lines():
+    # Read this boot only. Restrict the journal to kernel transport and selected messages.
+    pattern='All CPU|inconsistent modes|Booting Linux on physical CPU|arch_timer:|HYP mode'
+    commands={'dmesg':['/usr/bin/dmesg','--kernel'],
+              'journal':['/usr/bin/journalctl','-k','-b','0','--no-pager','-o','cat','--quiet',
+                         '--grep='+pattern,'--case-sensitive=yes','-n','100']}
+    logs={}
+    status={}
+    for name,cmd in commands.items():
+        try:
+            p=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                             timeout=10,env={'LC_ALL':'C'})
+            lines=p.stdout.decode(errors='replace').splitlines()
+            logs[name]='\n'.join(line for line in lines if re.search(pattern,line))
+            status[name]=dict(exit_code=p.returncode,el=boot_el(logs[name]))
+        except (OSError,subprocess.TimeoutExpired) as err:
+            status[name]=dict(error=type(err).__name__)
+    return '\n'.join(logs.values()),status
+
+def boot_facts(log):
+    timer=re.search(r'arch_timer:.*?running at ([0-9.]+)MHz',log)
+    cpu=re.search(r'Booting Linux on physical CPU (0x[0-9a-fA-F]+)',log)
+    return dict(linux_boot_el=boot_el(log),
+                timer_mhz_reported=timer.group(1) if timer else None,
+                linux_boot_mpidr=cpu.group(1) if cpu else None,
+                hyp_unavailable_message=bool(re.search(r'HYP mode not available',log)))
+
+def root_drivers():
+    # Walk device mapper/MD backing devices without printing disk identifiers.
+    seen=set()
+    drivers=set()
+    def visit(path):
+        path=path.resolve()
+        if path in seen or not path.is_dir():
+            return
+        seen.add(path)
+        for parent in (path,*path.parents):
+            if (parent/'driver').is_symlink():
+                drivers.add((parent/'driver').resolve().name)
+        for child in (path/'slaves').glob('*'):
+            visit(child)
+    dev=os.stat('/').st_dev
+    visit(Path('/sys/dev/block')/f'{os.major(dev)}:{os.minor(dev)}')
+    return sorted(drivers)
 
 def assess(r):
     if r['arch'] not in ('aarch64','arm64'):
@@ -61,7 +108,11 @@ def assess(r):
     if r['linux_boot_el']=='EL1':
         notes.append('Linux entered at EL1. Likely incompatible with EL2 stub. Confirm at EFI.')
     if r['linux_boot_el']=='unknown':
-        notes.append('Linux entry EL unknown. Check kernel log access or EFI inventory.')
+        notes.append('Linux entry EL unknown. Check log_sources or EFI inventory.')
+    if r['linux_boot_el']=='inconsistent':
+        notes.append('Conflicting CPU boot modes. Do not infer a single EL.')
+    if 'virtio_scsi' in r.get('root_drivers',[]):
+        notes.append('Linux root uses VirtIO SCSI. The Astra NVMe path cannot serve it directly.')
     for name,key,val in [('SPCR','uart','0x100002600000'),('APIC','gicd',[['0x100100000000',3]]),
                          ('APIC','gicr',[['0x100100140000',16777216]])]:
         actual=r[name].get(key)
@@ -75,15 +126,11 @@ def assess(r):
     return notes
 
 def probe():
-    try:
-        log=subprocess.run(['/usr/bin/dmesg'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                           timeout=5,env={'LC_ALL':'C'}).stdout.decode(errors='replace')
-    except (OSError,subprocess.TimeoutExpired):
-        log=''
+    log,status=kernel_lines()
     def drivers(bus):
         return sorted({p.resolve().name for p in Path('/sys/bus',bus,'devices').glob('*/driver') if p.is_symlink()})
     r=dict(arch=platform.machine(),linux_page_bytes=os.sysconf('SC_PAGE_SIZE'),
-           linux_boot_el=boot_el(log),efi_visible=Path('/sys/firmware/efi').is_dir(),
+           **boot_facts(log),log_sources=status,root_drivers=root_drivers(),efi_visible=Path('/sys/firmware/efi').is_dir(),
            pci_drivers=drivers('pci'),virtio_drivers=drivers('virtio'),
            cpu_count=os.cpu_count(),efi_current_el='unmeasured')
     for name in ('APIC','SPCR','FACP','GTDT'):
@@ -101,6 +148,11 @@ def test():
     assert boot_el('CPU: All CPU(s) started at EL1')=='EL1'
     assert boot_el('All CPU(s) started at EL2')=='EL2'
     assert boot_el('EL2 unavailable')=='unknown'
+    assert boot_el('All CPU(s) started at EL1\nAll CPU(s) started at EL2')=='inconsistent'
+    assert boot_el('CPU: CPUs started in inconsistent modes')=='inconsistent'
+    f=boot_facts('Booting Linux on physical CPU 0x0000000000 [0x1234]\narch_timer: cp15 timer(s) running at 25.00MHz (virt).\nkvm: HYP mode not available')
+    assert f['linux_boot_el']=='unknown' and f['hyp_unavailable_message']
+    assert f['timer_mhz_reported']=='25.00' and f['linux_boot_mpidr']=='0x0000000000'
     b=bytearray(44)+bytes([12,24])+bytes(6)+(0x8000000).to_bytes(8,'little')+bytes(4)+bytes([3,0,0,0])
     assert decode('APIC',make('APIC',b))['gicd']==[['0x8000000',3]]
     for bad in [b[:-1],make('APIC',bytearray(44)+bytes([11,0])),make('APIC',bytearray(44)+bytes([14,2]))]:
