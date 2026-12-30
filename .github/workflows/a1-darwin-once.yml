@@ -6,8 +6,12 @@ on:
 permissions: {}
 jobs:
   test:
-    if: github.repository == 'Cd1s/reinstall' && github.event.before == 'dabde288f40917466f1e3e94e460b94d9efc23ac'
-    runs-on: ubuntu-24.04
+    if: github.repository == 'Cd1s/reinstall' && github.event.before == '7d19609d96ed3128bc835845a0bf69cbff4e9aaf'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     steps:
       - name: Fetch fixed public test sources and verify their digests
@@ -16,8 +20,8 @@ jobs:
           for f in lab.py test_lab.py; do
             curl --retry 3 -fsSL "$base/$f" -o "$f"
           done
-          echo 'd6e4b81a3c3189cc144d5a1a8674c92c8904e1ccd53f1468cb75abf63ac9b504  lab.py' | sha256sum -c -
-          echo '2f3654f878f84ce793ad0edf85bdef36b2713ef3a8c570fa83eb9f48c710e70d  test_lab.py' | sha256sum -c -
+          echo '02b159ff0d8f4437bdc52a7ac37878c140f1ce06e174c81a83ab3edb1be925ce  lab.py' | sha256sum -c -
+          echo 'b8451ea7105f7998bceb95af81f9215867d58e7223e6280d4f91cd47a2d2f9f7  test_lab.py' | sha256sum -c -
           python3 -m unittest -v
       - name: Compile and boot under TCG with no host bind mounts
         run: |

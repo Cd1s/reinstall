@@ -19,16 +19,18 @@ python3 -I lab.py start
 ## 两次独立引导
 
 1. 基线使用上游的 QEMU 内存预加载方式，在 `serial.log` 采集串口。
-2. 单文件实验把同一份 XNU 和 APFS RAM 盘放进 ARM64 UEFI 应用的只读区，检查 PE 头、内存属性和负载内容。仅在模拟器内，从临时 FAT 卷启动，关闭图形显示和网络。取消 QEMU 预加载、ramfb 和分区日志写入。先查固件内存表，再尝试从 Batam 实测的起始地址 `0x48000000` 分配 2 GiB，失败即停止内核引导。使用 `efi-serial.log` 记录。第二次启动时内核请求 30 秒后返回，要求看到交回固件、定时器到期的内核日志和固件复位标记，并检查 QEMU 在 `-no-reboot` 下自行正常退出。
+2. 单文件实验把同一份 XNU 和 APFS RAM 盘放进 ARM64 UEFI 应用的只读区，检查 PE 头、内存属性和负载内容。仅在模拟器内，固件通过 PCI VirtIO SCSI 读取临时 FAT 卷上的 EFI 应用，关闭图形显示和网络。取消 QEMU 预加载、ramfb 和上游的原始分区日志写入。先查固件内存表，再尝试从 Batam 实测的起始地址 `0x48000000` 分配 2 GiB，失败即停止内核引导。使用 `efi-serial.log` 记录。第二次启动时内核请求 30 秒后返回，要求看到交回固件、定时器到期的内核日志和固件复位标记，并检查 QEMU 在 `-no-reboot` 下自行正常退出。
+
+单文件引导前会在临时 FAT 卷创建 64 KiB 的 `EFI/A1DARWIN/A1LOG.BIN`，以本次 XNUP 内容的 SHA-256 十六进制摘要标识。固件只在自身来源卷上打开现有文件，验证长度、标识和阶段后写入。启动前和交回固件后各记一次。模拟器退出后从这个镜像复制为 `receipt.bin` 复核，检查定时器和返回标记。这个标识只用于匹配构建，不能认证来源。EFI 访问模拟 SCSI 磁盘成功也不能证明 XNU 有 OCI 硬盘驱动。
 
 内核定时器依赖内核自身能够正常运行，早期挂死时无法保证返回。模拟器外层另有超时保护。两次都只使用临时 UEFI 变量文件，未测试 OCI BootNext、云端复位或自动回到 Debian。
 
 ## 通过条件
 
-两次都必须依次看到 EL1 与 25 MHz 实测标记、加载器跳转、Darwin 内核版本、板型、RAM 盘挂载、PID 1 和测试 shell，并且启动器正常退出且没有内核崩溃信号。脚本不会把一条 EFI 输出当成内核日志。首个进程是上游的开源测试程序，没有 Apple 桌面和用户数据。可单独使用 `python3 -I lab.py analyze serial.log` 在假定启动器退出码为零的情况下复核基线文本，不能用它判定单文件引导和复位。用 `python3 -m unittest -v` 执行主机端模拟测试。
+两次都要依次看到 EL1 与 25 MHz 实测标记、加载器跳转、Darwin 内核版本、PID 1 和测试 shell。内核识别板型和挂载 APFS 的输出都必须在内核版本之后、PID 1 之前出现，二者先后顺序不限。PID 1 也要确认板型、单个 CPU 和 arm64 架构。检查启动器正常退出且没有内核崩溃信号。脚本不会把一条 EFI 输出当成内核日志。首个进程是上游的开源测试程序，没有 Apple 桌面和用户数据。可单独使用 `python3 -I lab.py analyze serial.log` 在假定启动器退出码为零的情况下复核基线文本，不能用它判定单文件引导和复位。用 `python3 -m unittest -v` 执行主机端模拟测试。
 
 ## 选型依据
 
 - [xnulinux](https://github.com/AFK-surf/xnulinux/tree/e1aacf6ce3018139ac3457b0e540056818fd3af1) 需要 PAC，目前 A1 Linux 没有暴露 PACA/PACG。
 - [HakiOS 源码及其许可证](https://github.com/oosexgang/hakios-xnu-kernel/tree/af2c28996adea7dabcc63fe323a8170e1e8b9dd3) 的普通 arm64 内核与测试根。基线增加实测 CurrentEL 和 CNTFRQ_EL0 的日志，核对 GICD、GICR、UART 与 HVC 配置。构建使用 [Apple XNU 12377.121.6](https://github.com/apple-oss-distributions/xnu/tree/ac9718fb1af618d5ce8678d0dc6e8a58f252216f) 和 LLVM 19。上游自带的构建过程另取依赖和 SDK 头文件。
-- 当前只测试单核与 RAM 根，不覆盖 OCI VirtIO PCI SCSI、网络、GPU、多核和原生启动失败后的恢复。
+- 当前只测试单核与 RAM 根，不覆盖 XNU 直接访问 OCI VirtIO PCI SCSI、网络、GPU、多核和原生启动失败后的恢复。

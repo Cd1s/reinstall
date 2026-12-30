@@ -5,10 +5,13 @@ import lab
 
 OK="""A1LAB EL=1 FREQ=25000000
 jumping to 48004000
-Darwin Kernel Version 25.5.0: test fixture
+Darwin Kernel Version 12377.121.6: test fixture
 board: qemu-virt
 apfs: volume 0 "Root"
   user space: /sbin/launchd, pid 1, a program of this repository
+  board      qemu-virt (QEMU virt (aarch64))
+  processors 1
+  machine    arm64
 a shell on the console: help lists what it can do
 """
 def image(sub=0,pc=0x1200):
@@ -27,6 +30,13 @@ class Tests(unittest.TestCase):
     def test_missing_markers(self):
         for s in OK.splitlines():
             self.assertFalse(lab.verdict(OK.replace(s,''),0)['test_passed'])
+    def test_parallel_attach(self):
+        actual=OK.replace('board: qemu-virt\n','').replace('  user space:',
+             '... HAPTIC Iboard: qemu-virt (QEMU virt (aarch64)): virtio\n  user space:')
+        self.assertTrue(lab.verdict(actual,0)['test_passed'])
+        for a,b in [('Iboard: qemu-virt','Iboard: other'),('board      qemu-virt','board      other'),
+                    ('12377.121.6','12377.121.60'),('processors 1','processors 12'),('arm64\n','arm64e\n')]:
+            self.assertFalse(lab.verdict(actual.replace(a,b),0)['test_passed'])
     def test_false_success(self):
         for s in ('panic(cpu 0)', 'EARLY KERNEL EXCEPTION','THE KERNEL HUNG'):
             self.assertFalse(lab.verdict(OK+s,0)['test_passed'])
@@ -120,12 +130,28 @@ class Tests(unittest.TestCase):
             with self.assertRaises(RuntimeError,msg=str(pos)):lab.efi_info(bad,param)
         b[768:800]=param
         with self.assertRaises(RuntimeError):lab.efi_info(b,param)
+    def test_receipt(self):
+        tag='2'*64
+        a=b'kernel returned: log at 0'
+        b=b'--- loader_return_after expired ---'
+        raw=bytearray(tag.encode()+bytes(65536-64))
+        raw[64]=2
+        struct.pack_into('<II',raw,68,len(a),len(b))
+        raw[80:80+len(a+b)]=a+b
+        r=lab.decode_receipt(raw,tag)
+        self.assertEqual(r['phase'],'returned')
+        self.assertTrue(r['timer_marker'] and r['return_marker'])
+        for bad in (raw[:-1],b'0'+raw[1:],raw[:64]+bytes(1)+raw[65:],raw[:72]+b'x'*4+raw[76:]):
+            with self.assertRaises(RuntimeError):lab.decode_receipt(bad,tag)
+        with self.assertRaises(RuntimeError):lab.make_receipt_source('',';')
     def test_standalone(self):
         with patch.dict(os.environ,QEMU_FIRMWARE='/test/code.fd'):
             args=lab.standalone_cmd(Path('/test'))
         for absent in ('loader,','-kernel','-bios','/dev/','ramfb','-initrd','kvm','-netdev'):
             self.assertNotIn(absent,' '.join(args))
-        self.assertIn('if=virtio,format=raw,file=fat:rw:/test/lab-esp',args)
+        self.assertIn('if=none,format=raw,id=bootvol,file=/test/esp.fat',args)
+        self.assertIn('virtio-scsi-pci,disable-legacy=on,id=labscsi',args)
+        self.assertIn('scsi-hd,bus=labscsi.0,drive=bootvol,bootindex=1',args)
         log='A1LAB EMBEDDED=6400\nphys window 48000000 size 80000000, claim status 0\n'+OK+'kernel returned: log at 4567\n--- loader_return_after expired ---\nA1LAB EFI RESET\n'
         self.assertTrue(lab.standalone_verdict(log,0,6400)['test_passed'])
         for s in (log.replace('6400','6411'),log.replace('48000000','40000000'),log.replace('status 0','status 00'),log.replace('expired',''),'A1LAB EFI RESET'+log,OK):

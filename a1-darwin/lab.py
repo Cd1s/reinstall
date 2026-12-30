@@ -10,7 +10,7 @@ XNU='ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
 SDK='87295f1333980f7d0d6f69a0c6ba57fa11fe5c6d'
 DEPS=('build-essential ca-certificates git curl python3 perl xz-utils flex bison m4 autoconf automake '
       'gawk clang-19 lld-19 llvm-19 libncurses-dev zlib1g-dev libssl-dev pkg-config '
-      'qemu-system-arm qemu-efi-aarch64 qemu-system-data qemu-utils dosfstools file '
+      'qemu-system-arm qemu-efi-aarch64 qemu-system-data qemu-utils dosfstools mtools file '
       'uuid-dev rsync bc xxd bzip2 patch procps unzip cpio hostname').split()
 BIN=Path('/usr/lib/llvm-19/bin')
 ROOT=Path('/var/lib/a1-darwin')
@@ -65,15 +65,21 @@ def kernel_info(file):
 def verdict(log,rc):
     lines=re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]','',log.replace('\r','')).splitlines()
     signals=[('profile',r'A1LAB EL=1 FREQ=25000000\b'),('jump',r'jumping to [0-9a-fA-F]+'),
-             ('darwin',r'^Darwin Kernel Version [0-9]'),('board',r'^board: qemu-virt\b'),
+             ('darwin',r'^Darwin Kernel Version 12377\.121\.6\b'),
+             ('board',r'(?:^board: qemu-virt(?: |$)|board: qemu-virt \(QEMU virt \(aarch64\)\): virtio\b|^backlight: board qemu-virt, backend )'),
              ('root',r'apfs: volume 0 "Root"'),('pid1',r'user space: /sbin/launchd, pid 1\b'),
+             ('user_board',r'^\s+board\s+qemu-virt \(QEMU virt \(aarch64\)\)$'),
+             ('single_cpu',r'^\s+processors\s+1$'),('arch',r'^\s+machine\s+arm64$'),
              ('shell',r'a shell on the console')]
     seen={}
     for k,pattern in signals:
         seen[k]=next((i for i,s in enumerate(lines) if re.search(pattern,s)),None)
     panic=any(re.search(r'panic\(|EARLY KERNEL EXCEPTION|THE KERNEL HUNG|Kernel panic',s,re.I) for s in lines)
-    order=list(seen.values())
-    passed=(rc==0 and not panic and None not in order and all(a<b for a,b in zip(order,order[1:])))
+    # Board discovery and APFS attachment are independent. The kernel can
+    # concatenate a long config line with the following board record.
+    order=[i for k,i in seen.items() if k!='board']
+    passed=(rc==0 and not panic and None not in seen.values() and
+            seen['darwin']<seen['board']<seen['pid1'] and all(a<b for a,b in zip(order,order[1:])))
     return dict(mode='QEMU TCG, 1 vCPU, 6 GiB, APFS RAM disk',native_oci=False,macos_desktop=False,
                 milestones={k:i is not None for k,i in seen.items()},panic=panic,runner_exit=rc,
                 darwin_version=lines[seen['darwin']][:180] if seen['darwin'] is not None else None,
@@ -137,13 +143,113 @@ def efi_info(image,payload):
             return dict(bytes=len(image),sha256=hashlib.sha256(image).hexdigest(),payload_bytes=len(payload))
     raise RuntimeError('XNUP not in a mapped PE section')
 
+# Save a bounded log to ONE seeded file on the firmware volume. With no seed
+# or with a different build, EFI reports failure and never starts XNU.
+RECEIPT = r'''
+typedef struct {
+    uint32_t rev;
+    efi_handle parent;
+    efi_system_table *system;
+    efi_handle device;
+} lab_loaded;
+typedef struct lab_file lab_file;
+struct lab_file {
+    uint64_t rev;
+    efi_status (EFIAPI *open)(lab_file *,lab_file **,char16 *,uint64_t,uint64_t);
+    efi_status (EFIAPI *close)(lab_file *);
+    void *remove;
+    efi_status (EFIAPI *read)(lab_file *,uint64_t *,void *);
+    efi_status (EFIAPI *write)(lab_file *,uint64_t *,const void *);
+    void *get_position;
+    efi_status (EFIAPI *seek)(lab_file *,uint64_t);
+    void *get_info,*set_info;
+    efi_status (EFIAPI *flush)(lab_file *);
+};
+typedef struct lab_fs {
+    uint64_t rev;
+    efi_status (EFIAPI *open_volume)(struct lab_fs *,lab_file **);
+} lab_fs;
+static const char lab_tag[] = "@SHA@";
+static unsigned char lab_result[65536];
+static int lab_record(const char *msg,uint64_t n,int complete)
+{
+    static const efi_guid li={0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0,0xa0,0xc9,0x69,0x72,0x3b}};
+    static const efi_guid sf={0x964e5b22,0x6459,0x11d2,{0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b}};
+    lab_loaded *img=NULL;
+    lab_fs *fs=NULL;
+    lab_file *dir=NULL,*out=NULL;
+    if (EFI_ERROR(BS->handle_protocol(IMAGE,&li,(void **)&img)) || !img ||
+        EFI_ERROR(BS->handle_protocol(img->device,&sf,(void **)&fs)) || !fs ||
+        EFI_ERROR(fs->open_volume(fs,&dir)) || !dir) return 0;
+    efi_status status=dir->open(dir,&out,(char16 *)L"\\EFI\\A1DARWIN\\A1LOG.BIN",3,0);
+    dir->close(dir);
+    if (EFI_ERROR(status) || !out) return 0;
+    int ok=0;
+    uint64_t bytes=sizeof(lab_result);
+    char extra;
+    uint64_t end=1;
+    if (out->read(out,&bytes,lab_result) || bytes!=sizeof(lab_result) ||
+        out->read(out,&end,&extra) || end!=0 ||
+        memcmp(lab_result,lab_tag,64)!=0 || lab_result[64]!=(complete ? 1 : 0) ||
+        out->seek(out,0)) goto done;
+    memset(lab_result+64,0,sizeof(lab_result)-64);
+    lab_result[64]=complete ? 2 : 1;
+    uint32_t loader_len=log_len>8192 ? 8192 : log_len;
+    uint32_t count=msg==NULL ? 0 : n>sizeof(lab_result)-80-loader_len ? sizeof(lab_result)-80-loader_len : n;
+    memcpy(lab_result+68,&loader_len,4);
+    memcpy(lab_result+72,&count,4);
+    memcpy(lab_result+80,log_buf+log_len-loader_len,loader_len);
+    if (count) memcpy(lab_result+80+loader_len,msg+n-count,count);
+    if (out->write(out,&bytes,lab_result) || bytes!=sizeof(lab_result) || out->flush(out)) goto done;
+    ok=1;
+done:
+    if (out->close(out)) ok=0;
+    return ok;
+}
+'''
+def make_receipt_source(src,tag):
+    require(re.fullmatch('[a-f0-9]{64}',tag),'Invalid receipt tag')
+    marker='#include "src/run.c"'
+    src=replace_one(src,marker,RECEIPT.replace('@SHA@',tag)+marker)
+    return replace_one(src,'install_exception_hook();',r'''if (!lab_record(NULL,0,0)) {
+        print("A1LAB NO RECEIPT FILE\n");
+        return EFI_ERROR_BIT | 21;
+    }
+    install_exception_hook();''')
+
+def decode_receipt(data,tag):
+    require(len(data)==65536 and data[:64]==tag.encode() and data[64] in (1,2),'Bad receipt or wrong build')
+    a,b=struct.unpack_from('<II',data,68)
+    require(0<a<=8192 and 80+a+b<=len(data),'Out of range log')
+    loader=data[80:80+a].decode(errors='replace')
+    kernel=data[80+a:80+a+b].decode(errors='replace')
+    return dict(phase='returned' if data[64]==2 else 'entered',loader_bytes=a,kernel_bytes=b,
+                timer_marker='--- loader_return_after expired ---' in kernel,
+                return_marker='kernel returned: log at ' in loader,
+                darwin_marker='Darwin Kernel Version 12377.121.6' in kernel)
+
+def prepare_scsi(work,tag):
+    image=work/'esp.fat'
+    with image.open('xb') as f: f.truncate(128*1024**2)
+    run('mkfs.fat','-F','32',image)
+    run('mmd','-i',image,'::/EFI','::/EFI/BOOT','::/EFI/A1DARWIN')
+    run('mcopy','-i',image,work/'lab-esp/EFI/BOOT/BOOTAA64.EFI','::/EFI/BOOT/BOOTAA64.EFI')
+    seed=work/'seed.bin'
+    seed.write_bytes(tag.encode().ljust(65536,b'\0'))
+    run('mcopy','-i',image,seed,'::/EFI/A1DARWIN/A1LOG.BIN')
+
 def build_standalone(port,work,kernel):
     d=port/'arch/arm64/boot'
     payload=d/'a1.xnup'
     run('python3',d/'mkpayload.py','-o',payload,'kernel='+str(kernel),'ramdisk='+str(work/'root.img'),
         '--cmdline=-v cpus=1 rd=md0 loader_return_after=30',cwd=port)
     src=d/'loader.c'
-    src.write_text(embedded_source(src.read_text(),payload.stat().st_size))
+    tag=hashlib.sha256(payload.read_bytes()).hexdigest()
+    src.write_text(make_receipt_source(embedded_source(src.read_text(),payload.stat().st_size),tag))
+    handoff=d/'src/run.c'
+    handoff.write_text(replace_one(handoff.read_text(),'write_logs(klog, klog_len);',
+                   r'''print("A1LAB RECEIPT=%u\n", (unsigned)lab_record(klog,klog_len,1));
+    write_logs(klog, klog_len);'''))
     logs=d/'src/logstore.c'
     logs.write_text(replace_one(logs.read_text(),'efi_block_io *bio = find_log_partition();',
                                 'efi_block_io *bio = NULL; /* only the console */'))
@@ -154,14 +260,19 @@ def build_standalone(port,work,kernel):
     target=work/'lab-esp/EFI/BOOT/BOOTAA64.EFI'
     target.parent.mkdir(parents=True)
     shutil.copyfile(d/'loader.efi',target)
-    return efi_info(target.read_bytes(),payload.read_bytes())
+    result=efi_info(target.read_bytes(),payload.read_bytes())
+    prepare_scsi(work,tag)
+    result['payload_sha256']=tag
+    return result
 
 def standalone_cmd(work):
     return ['qemu-system-aarch64','-machine','virt,gic-version=3','-cpu',CPU,'-accel','tcg,tb-size=256',
             '-m','6G','-smp','1','-no-reboot','-display','none','-monitor','none','-nic','none',
             '-drive','if=pflash,format=raw,readonly=on,file='+os.environ['QEMU_FIRMWARE'],
             '-drive','if=pflash,format=raw,file='+str(work/'lab-vars.fd'),
-            '-drive','if=virtio,format=raw,file=fat:rw:'+str(work/'lab-esp'),
+            '-device','virtio-scsi-pci,disable-legacy=on,id=labscsi',
+            '-drive','if=none,format=raw,id=bootvol,file='+str(work/'esp.fat'),
+            '-device','scsi-hd,bus=labscsi.0,drive=bootvol,bootindex=1',
             '-device','virtio-rng-pci','-serial','file:'+str(work/'efi-serial.log')]
 
 def standalone_verdict(log,rc,size):
@@ -179,18 +290,18 @@ def standalone_verdict(log,rc,size):
     result['test_passed'] &= result['embedded_and_claimed'] and result['timer_return']
     return result
 
-def boot_standalone(work,size):
+def boot_standalone(work,efi):
     var=Path(os.environ['QEMU_FIRMWARE']).with_name('AAVMF_VARS.fd')
     shutil.copyfile(var,work/'lab-vars.fd')
     serial=work/'efi-serial.log'
-    deadline=time.monotonic()+480
+    deadline=time.monotonic()+180
     cmd=standalone_cmd(work)
     with subprocess.Popen(cmd,stdin=subprocess.DEVNULL) as proc:
         try:
             rc=1
             while proc.poll() is None and time.monotonic()<deadline:
                 log=serial.read_text(errors='replace') if serial.exists() else ''
-                if re.search(r'panic\(|EARLY KERNEL EXCEPTION|THE KERNEL HUNG|no free range of 32 MB',log):
+                if re.search(r'panic\(|EARLY KERNEL EXCEPTION|THE KERNEL HUNG|no free range of 32 MB|A1LAB NO RECEIPT FILE|No bootable option',log):
                     break
                 time.sleep(1)
             if proc.poll() is not None: rc=proc.returncode
@@ -200,7 +311,18 @@ def boot_standalone(work,size):
                 try: proc.wait(10)
                 except subprocess.TimeoutExpired: proc.kill()
     log=serial.read_text(errors='replace') if serial.exists() else ''
-    return standalone_verdict(log,rc,size)
+    result=standalone_verdict(log,rc,efi['payload_bytes'])
+    result['transport']='UEFI PCI VirtIO SCSI, APFS RAM root'
+    try:
+        out=work/'receipt.bin'
+        run('mcopy','-i',work/'esp.fat','::/EFI/A1DARWIN/A1LOG.BIN',out)
+        rec=decode_receipt(out.read_bytes(),efi['payload_sha256'])
+        result['receipt']=rec
+        result['test_passed'] &= (rec['phase']=='returned' and rec['return_marker'] and rec['timer_marker']
+                                  and 'A1LAB RECEIPT=1' in log)
+    except (OSError,RuntimeError,subprocess.SubprocessError) as exc:
+        result.update(test_passed=False,receipt_error=str(exc)[:140])
+    return result
 
 def run(*args,cwd=None,timeout=1800):
     subprocess.run([str(a) for a in args],check=True,cwd=cwd,timeout=timeout,stdin=subprocess.DEVNULL)
@@ -233,7 +355,7 @@ def build(work):
     port=work/'port'
     kernel=work/'xnu/BUILD/obj/mach.development.bcm2837'
     serial=work/'serial.log'
-    report=dict(port=PORT,apple_xnu=XNU,sdk=SDK,profile=CPU,test_passed=False,native_oci=False,macos_desktop=False)
+    report=dict(build_host=os.uname().machine,port=PORT,apple_xnu=XNU,sdk=SDK,profile=CPU,test_passed=False,native_oci=False,macos_desktop=False)
     def step(name):
         report.update(stage=name)
         (work/'result.new').write_text(json.dumps(report,indent=2)+'\n')
@@ -273,7 +395,7 @@ def build(work):
         step('standalone-build')
         report['efi']=build_standalone(port,work,kernel)
         step('standalone-boot')
-        report['standalone']=boot_standalone(work,report['efi']['payload_bytes'])
+        report['standalone']=boot_standalone(work,report['efi'])
         report['test_passed']=baseline['test_passed'] and report['standalone']['test_passed']
         step('finished')
     except Exception as exc:
@@ -314,8 +436,8 @@ def worker():
         if log.is_file():
             print('Selected serial lines from',log.name)
             for line in log.read_text(errors='replace').splitlines():
-                if re.search(r'A1LAB |phys window|jumping to |^Darwin Kernel Version|^board: |apfs: volume 0|user space: /sbin/launchd|a shell on the console|kernel returned:|loader_return_after expired',line):
-                    print(ascii(line[:220]),flush=True)
+                if re.search(r'A1LAB |phys window|jumping to |^Darwin Kernel Version|board: qemu-virt|backlight: board |apfs: volume 0|page size 16384|user space: /sbin/launchd|a shell on the console|kernel returned:|loader_return_after expired|gic: v3,|^\s+(board|processors|machine)\s+',line):
+                    print(ascii(line[-220:]),flush=True)
     if proc.returncode:
         for p in (work/'deps/exporthdrs.log',work/'build.log',work/'serial.log',work/'efi-serial.log'):
             if p.is_file():
@@ -327,6 +449,8 @@ def worker():
                     issues=re.compile(r'error:|not found|No such file|[Ff]ailed|denied|\*\*\*|Error [0-9]|Traceback',re.I)
                     for line in [s for s in chunk.splitlines() if issues.search(s)][:8]:
                         print(ascii(line[-500:]),flush=True)
+                    if p.name.endswith('serial.log'):
+                        print(ascii(chunk[:3500]),flush=True)
                     print(ascii(chunk[-4200:]),flush=True)
     return proc.returncode
 
