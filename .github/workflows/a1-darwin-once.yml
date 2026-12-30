@@ -1,0 +1,27 @@
+name: A1 Darwin isolated build test
+on:
+  push:
+    branches: [oci-a1-probe]
+    paths: [.github/workflows/a1-darwin-once.yml]
+permissions: {}
+jobs:
+  test:
+    if: github.repository == 'Cd1s/reinstall' && github.event.before == 'd28f17ee2ca1050bfe7f216fffe0eb245ec8067e'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - name: Fetch fixed public test sources and verify their digests
+        run: |
+          base=https://raw.githubusercontent.com/Cd1s/reinstall/d28f17ee2ca1050bfe7f216fffe0eb245ec8067e/a1-darwin
+          for f in lab.py test_lab.py; do
+            curl --retry 3 -fsSL "$base/$f" -o "$f"
+          done
+          echo '8f4aa82f14f8cc386aaa04cf890ea2d104e7c73c1977b6ba34574f876042eba3  lab.py' | sha256sum -c -
+          echo '511850ece5cddf24c0a703360699897176981ae96575ce804121cbb4c7511c22  test_lab.py' | sha256sum -c -
+          python3 -m unittest -v
+      - name: Compile and boot under TCG with no host bind mounts
+        run: |
+          token=$(openssl rand -hex 20)
+          echo "::stop-commands::$token"
+          python3 -I lab.py start
+          echo "::$token::"
