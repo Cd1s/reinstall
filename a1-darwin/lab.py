@@ -79,6 +79,129 @@ def verdict(log,rc):
                 darwin_version=lines[seen['darwin']][:180] if seen['darwin'] is not None else None,
                 test_passed=passed)
 
+def replace_one(s,old,new):
+    require(s.count(old)==1,'Unexpected upstream code around '+old[:45])
+    return s.replace(old,new)
+
+def embedded_source(source,size):
+    require("a1_xnup" not in source,"Already embedded")
+    require(32<=size<=64*1024**2,'Bad XNUP length')
+    marker='#include "src/conventions.h"'
+    # The EFI image owns its read-only section. No QEMU generic loader, USB
+    # transfer, fixed payload address, or unclaimed RAM to copy a payload to.
+    decl=r'''
+extern const unsigned char a1_xnup[@SIZE@];
+__asm__(".section .rdata,\"dr\"\n"
+        ".balign 16\n.globl a1_xnup\na1_xnup:\n.incbin \"a1.xnup\"\n.text\n");
+#define PAYLOAD_BASE ((uint64_t)(uintptr_t)a1_xnup)
+#define PAYLOAD_MAX_SIZE ((uint64_t)sizeof(a1_xnup))
+'''.replace('@SIZE@',str(size))
+    source=replace_one(source,marker,decl+marker)
+    source=replace_one(source,'install_exception_hook();',r'''print("A1LAB EMBEDDED=%u\n", (unsigned)sizeof(a1_xnup));
+    if (!parse_payload(&pi, 0) || pi.kernel == NULL || pi.usb_mode || pi.forced_base)
+        return 0x8000000000000001ULL;
+    install_exception_hook();''')
+    source=replace_one(source,'\n\treboot();','\n    print("A1LAB EFI RESET\\n");\n    reboot();')
+    return source
+
+def measured_window(source):
+    # Use only the first 2 GiB at the measured A1 base, and only when the
+    # entire range belongs to one free descriptor AND AllocatePages succeeds.
+    anchor='lo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);'
+    source=replace_one(source,anchor,'''if (lo > 0x48000000ULL || hi < 0xc8000000ULL) continue;
+        lo = 0x48000000ULL;
+        hi = 0xc8000000ULL;
+        '''+anchor)
+    return replace_one(source,'if (win_size != 0) {','if (pi->forced_base) return 0;\n    if (win_size != 0) {')
+
+def efi_info(image,payload):
+    require(32<=len(payload)<=64*1024**2 and payload[:4]==b'XNUP' and
+            struct.unpack_from('<I',payload,4)[0]==len(payload)-8,'Invalid XNUP')
+    require(image[:2]==b'MZ' and len(image)>=64,'Missing EFI image')
+    pe=struct.unpack_from('<I',image,60)[0]
+    require(64<=pe<=len(image)-96 and image[pe:pe+4]==b'PE\0\0','Bad PE header')
+    cpu,n=struct.unpack_from('<HH',image,pe+4)
+    length=struct.unpack_from('<H',image,pe+20)[0]
+    table=pe+24+length
+    require(cpu==0xaa64 and 1<=n<=96 and length>=70 and table+40*n<=len(image) and
+            struct.unpack_from('<H',image,pe+24)[0]==0x20b and
+            struct.unpack_from('<H',image,pe+24+68)[0]==10,'Expected AArch64 EFI application')
+    i=image.find(payload)
+    require(i>=0 and i%16==0 and image.find(payload,i+1)<0,'Missing or duplicate XNUP')
+    for k in range(n):
+        p=table+40*k
+        vs,va,fs,off=struct.unpack_from('<4I',image,p+8)
+        perms=struct.unpack_from('<I',image,p+36)[0]
+        if off<=i and i+len(payload)<=off+min(vs,fs) and off+fs<=len(image):
+            require(perms&0xe0000000==0x40000000 and (i-off+va)%16==0,'Expected aligned read-only XNUP')
+            return dict(bytes=len(image),sha256=hashlib.sha256(image).hexdigest(),payload_bytes=len(payload))
+    raise RuntimeError('XNUP not in a mapped PE section')
+
+def build_standalone(port,work,kernel):
+    d=port/'arch/arm64/boot'
+    payload=d/'a1.xnup'
+    run('python3',d/'mkpayload.py','-o',payload,'kernel='+str(kernel),'ramdisk='+str(work/'root.img'),
+        '--cmdline=-v cpus=1 rd=md0 loader_return_after=30',cwd=port)
+    src=d/'loader.c'
+    src.write_text(embedded_source(src.read_text(),payload.stat().st_size))
+    logs=d/'src/logstore.c'
+    logs.write_text(replace_one(logs.read_text(),'efi_block_io *bio = find_log_partition();',
+                                'efi_block_io *bio = NULL; /* only the console */'))
+    win=d/'src/window.c'
+    win.write_text(measured_window(win.read_text()))
+    os.environ['LOADER_BASE']='0x150000000'
+    run('arch/arm64/boot/build.sh',cwd=port)
+    target=work/'lab-esp/EFI/BOOT/BOOTAA64.EFI'
+    target.parent.mkdir(parents=True)
+    shutil.copyfile(d/'loader.efi',target)
+    return efi_info(target.read_bytes(),payload.read_bytes())
+
+def standalone_cmd(work):
+    return ['qemu-system-aarch64','-machine','virt,gic-version=3','-cpu',CPU,'-accel','tcg,tb-size=256',
+            '-m','6G','-smp','1','-no-reboot','-display','none','-monitor','none','-nic','none',
+            '-drive','if=pflash,format=raw,readonly=on,file='+os.environ['QEMU_FIRMWARE'],
+            '-drive','if=pflash,format=raw,file='+str(work/'lab-vars.fd'),
+            '-drive','if=virtio,format=raw,file=fat:rw:'+str(work/'lab-esp'),
+            '-device','virtio-rng-pci','-serial','file:'+str(work/'efi-serial.log')]
+
+def standalone_verdict(log,rc,size):
+    log=log.replace('\r','')
+    result=verdict(log,rc)
+    a=log.find('A1LAB EMBEDDED='+str(size)+'\n')
+    b=log.find('phys window 48000000 size 80000000, claim status 0\n')
+    c=log.find('A1LAB EL=1 FREQ=25000000')
+    result['embedded_and_claimed']=0<=a<b<c
+    shell=log.find('a shell on the console')
+    back=log.find('kernel returned: log at ')
+    timeout=log.find('--- loader_return_after expired ---')
+    reset=log.find('A1LAB EFI RESET')
+    result['timer_return']=0<=shell<back<timeout<reset and rc==0
+    result['test_passed'] &= result['embedded_and_claimed'] and result['timer_return']
+    return result
+
+def boot_standalone(work,size):
+    var=Path(os.environ['QEMU_FIRMWARE']).with_name('AAVMF_VARS.fd')
+    shutil.copyfile(var,work/'lab-vars.fd')
+    serial=work/'efi-serial.log'
+    deadline=time.monotonic()+480
+    cmd=standalone_cmd(work)
+    with subprocess.Popen(cmd,stdin=subprocess.DEVNULL) as proc:
+        try:
+            rc=1
+            while proc.poll() is None and time.monotonic()<deadline:
+                log=serial.read_text(errors='replace') if serial.exists() else ''
+                if re.search(r'panic\(|EARLY KERNEL EXCEPTION|THE KERNEL HUNG|no free range of 32 MB',log):
+                    break
+                time.sleep(1)
+            if proc.poll() is not None: rc=proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try: proc.wait(10)
+                except subprocess.TimeoutExpired: proc.kill()
+    log=serial.read_text(errors='replace') if serial.exists() else ''
+    return standalone_verdict(log,rc,size)
+
 def run(*args,cwd=None,timeout=1800):
     subprocess.run([str(a) for a in args],check=True,cwd=cwd,timeout=timeout,stdin=subprocess.DEVNULL)
 
@@ -145,7 +268,13 @@ def build(work):
              '--log',str(serial),str(kernel)]
         rc=subprocess.run(cmd,cwd=port,timeout=560,stdin=subprocess.DEVNULL).returncode
         log=serial.read_text(errors='replace') if serial.exists() else ''
-        report.update(verdict(log,rc))
+        baseline=verdict(log,rc)
+        report['baseline']=baseline
+        step('standalone-build')
+        report['efi']=build_standalone(port,work,kernel)
+        step('standalone-boot')
+        report['standalone']=boot_standalone(work,report['efi']['payload_bytes'])
+        report['test_passed']=baseline['test_passed'] and report['standalone']['test_passed']
         step('finished')
     except Exception as exc:
         report['error']=str(exc)[:500]
@@ -181,8 +310,14 @@ def worker():
         print(status_dir().read_text(),flush=True)
     if not result.exists():
         status_dir().write_text(json.dumps(dict(run=work.name,error='Worker exited before generating a report',code=proc.returncode))+'\n')
+    for log in (work/'serial.log',work/'efi-serial.log'):
+        if log.is_file():
+            print('Selected serial lines from',log.name)
+            for line in log.read_text(errors='replace').splitlines():
+                if re.search(r'A1LAB |phys window|jumping to |^Darwin Kernel Version|^board: |apfs: volume 0|user space: /sbin/launchd|a shell on the console|kernel returned:|loader_return_after expired',line):
+                    print(ascii(line[:220]),flush=True)
     if proc.returncode:
-        for p in (work/'deps/exporthdrs.log',work/'build.log',work/'serial.log'):
+        for p in (work/'deps/exporthdrs.log',work/'build.log',work/'serial.log',work/'efi-serial.log'):
             if p.is_file():
                 with p.open('rb') as f:
                     size=p.stat().st_size

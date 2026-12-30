@@ -83,7 +83,51 @@ class Tests(unittest.TestCase):
                 self.assertIn('-nic none',cmd)
                 (work/'serial.log').write_text(OK)
                 return subprocess.CompletedProcess(cmd,0)
-            with patch('lab.fetch',fetch),patch('lab.validate_board'),patch('lab.kernel_info',return_value={}),patch.object(Path,'is_file',return_value=True),patch('lab.subprocess.run',guest),patch('builtins.print'):
+            with patch('lab.build_standalone',return_value={'payload_bytes':64}),patch('lab.boot_standalone',return_value={'test_passed':True}),patch('lab.fetch',fetch),patch('lab.validate_board'),patch('lab.kernel_info',return_value={}),patch.object(Path,'is_file',return_value=True),patch('lab.subprocess.run',guest),patch('builtins.print'):
                 self.assertEqual(lab.build(work),0)
             os.chdir(wd)
+    def test_embedded(self):
+        s='#include "src/conventions.h"\ninstall_exception_hook();\n\treboot();'
+        code=lab.embedded_source(s,3210032)
+        self.assertIn('a1_xnup[3210032]',code)
+        self.assertIn('.incbin',code)
+        self.assertIn('pi.usb_mode || pi.forced_base',code)
+        for src,size in [(s+s,64),(s,4),(s,2**27),(code,32)]:
+            with self.assertRaises(RuntimeError):lab.embedded_source(src,size)
+    def test_window(self):
+        s='if (win_size != 0) {\nlo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);'
+        code=lab.measured_window(s)
+        self.assertIn('lo > 0x48000000ULL || hi < 0xc8000000ULL',code)
+        self.assertIn('if (pi->forced_base) return 0',code)
+        with self.assertRaises(RuntimeError):lab.measured_window(s+s)
+    def test_pe(self):
+        b=bytearray(1024)
+        b[:2]=b'MZ'
+        struct.pack_into('<I',b,60,0x80)
+        struct.pack_into('<4sHH',b,128,b'PE\0\0',0xaa64,1)
+        struct.pack_into('<HHH',b,148,240,0,0x20b)
+        struct.pack_into('<H',b,220,10)
+        struct.pack_into('<4I',b,400,512,4096,512,512)
+        struct.pack_into('<I',b,428,0x40000040)
+        param=struct.pack('<4sI24x',b'XNUP',24)
+        b[512:544]=param
+        self.assertEqual(lab.efi_info(b,param)['payload_bytes'],32)
+        for pos in (0,60,128,132,152,220,401,405,409,412,431,513,519):
+            bad=b.copy()
+            bad[pos]^=0xff
+            if pos in [401,405,409]:bad[pos]=0
+            if pos==405:bad[404]=1
+            with self.assertRaises(RuntimeError,msg=str(pos)):lab.efi_info(bad,param)
+        b[768:800]=param
+        with self.assertRaises(RuntimeError):lab.efi_info(b,param)
+    def test_standalone(self):
+        with patch.dict(os.environ,QEMU_FIRMWARE='/test/code.fd'):
+            args=lab.standalone_cmd(Path('/test'))
+        for absent in ('loader,','-kernel','-bios','/dev/','ramfb','-initrd','kvm','-netdev'):
+            self.assertNotIn(absent,' '.join(args))
+        self.assertIn('if=virtio,format=raw,file=fat:rw:/test/lab-esp',args)
+        log='A1LAB EMBEDDED=6400\nphys window 48000000 size 80000000, claim status 0\n'+OK+'kernel returned: log at 4567\n--- loader_return_after expired ---\nA1LAB EFI RESET\n'
+        self.assertTrue(lab.standalone_verdict(log,0,6400)['test_passed'])
+        for s in (log.replace('6400','6411'),log.replace('48000000','40000000'),log.replace('status 0','status 00'),log.replace('expired',''),'A1LAB EFI RESET'+log,OK):
+            self.assertFalse(lab.standalone_verdict(s,0,6400)['test_passed'])
 if __name__=='__main__':unittest.main()
