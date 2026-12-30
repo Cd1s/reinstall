@@ -130,6 +130,16 @@ class Tests(unittest.TestCase):
             with self.assertRaises(RuntimeError,msg=str(pos)):lab.efi_info(bad,param)
         b[768:800]=param
         with self.assertRaises(RuntimeError):lab.efi_info(b,param)
+    def test_disk_image(self):
+        self.assertIn('/usr/sbin',lab.ENV_PATH.split(':'))
+        with tempfile.TemporaryDirectory() as d,patch('lab.run') as run:
+            root=Path(d)
+            lab.prepare_scsi(root,'f'*64)
+            img=root/'esp.fat'
+            self.assertEqual(img.stat().st_size,128<<20)
+            self.assertEqual((root/'seed.bin').stat().st_size,65536)
+            self.assertEqual(run.call_args_list[0].args,('mkfs.fat','-F','32',img))
+            self.assertTrue(all(img in c.args for c in run.call_args_list))
     def test_receipt(self):
         tag='2'*64
         a=b'kernel returned: log at 0'

@@ -16,7 +16,7 @@ BIN=Path('/usr/lib/llvm-19/bin')
 ROOT=Path('/var/lib/a1-darwin')
 HERE=Path(__file__).resolve()
 CPU='neoverse-n1,cntfrq=25000000'
-ENV_PATH='/usr/lib/llvm-19/bin:/usr/local/bin:/usr/bin:/bin'
+ENV_PATH='/usr/lib/llvm-19/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin'
 def require(condition,message):
     if not condition:
         raise RuntimeError(message)
@@ -232,7 +232,8 @@ def prepare_scsi(work,tag):
     image=work/'esp.fat'
     with image.open('xb') as f: f.truncate(128*1024**2)
     run('mkfs.fat','-F','32',image)
-    run('mmd','-i',image,'::/EFI','::/EFI/BOOT','::/EFI/A1DARWIN')
+    for folder in ['::/EFI','::/EFI/BOOT','::/EFI/A1DARWIN']:
+        run('mmd','-i',image,folder)
     run('mcopy','-i',image,work/'lab-esp/EFI/BOOT/BOOTAA64.EFI','::/EFI/BOOT/BOOTAA64.EFI')
     seed=work/'seed.bin'
     seed.write_bytes(tag.encode().ljust(65536,b'\0'))
@@ -363,7 +364,7 @@ def build(work):
         print('A1LAB',name,flush=True)
     try:
         step('dependencies')
-        for tool in ['git','clang','lld-link','ld64.lld','llvm-libtool-darwin','gawk','qemu-system-aarch64']:
+        for tool in ['git','clang','lld-link','ld64.lld','llvm-libtool-darwin','gawk','qemu-system-aarch64','mkfs.fat','mmd','mcopy']:
             require(shutil.which(tool),'Missing '+tool)
         require(Path(os.environ['QEMU_FIRMWARE']).is_file(),'Missing AAVMF')
         require('neoverse-n1' in subprocess.check_output(['qemu-system-aarch64','-cpu','help'],text=True),'Missing N1 model')

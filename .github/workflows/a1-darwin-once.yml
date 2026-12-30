@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   test:
-    if: github.repository == 'Cd1s/reinstall' && github.event.before == '7d19609d96ed3128bc835845a0bf69cbff4e9aaf'
+    if: github.repository == 'Cd1s/reinstall' && github.event.before == '94723e8e86f77c2eef87f9d1d10e7c6b9e773ea3'
     strategy:
       fail-fast: false
       matrix:
@@ -20,8 +20,8 @@ jobs:
           for f in lab.py test_lab.py; do
             curl --retry 3 -fsSL "$base/$f" -o "$f"
           done
-          echo '02b159ff0d8f4437bdc52a7ac37878c140f1ce06e174c81a83ab3edb1be925ce  lab.py' | sha256sum -c -
-          echo 'b8451ea7105f7998bceb95af81f9215867d58e7223e6280d4f91cd47a2d2f9f7  test_lab.py' | sha256sum -c -
+          echo 'a12618ca4b4173533ed3eab996c240d0a400d51bc74b234ce6674f6951975c50  lab.py' | sha256sum -c -
+          echo '0d4be43c94da03918079fecb47a6eed6b667a403af01c76d22c85c4d25e5adea  test_lab.py' | sha256sum -c -
           python3 -m unittest -v
       - name: Compile and boot under TCG with no host bind mounts
         run: |
