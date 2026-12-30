@@ -11,7 +11,7 @@ SDK='87295f1333980f7d0d6f69a0c6ba57fa11fe5c6d'
 DEPS=('build-essential ca-certificates git curl python3 perl xz-utils flex bison m4 autoconf automake '
       'gawk clang-19 lld-19 llvm-19 libncurses-dev zlib1g-dev libssl-dev pkg-config '
       'qemu-system-arm qemu-efi-aarch64 qemu-system-data qemu-utils dosfstools file '
-      'rsync bc xxd bzip2 patch procps unzip cpio python3-packaging hostname').split()
+      'uuid-dev rsync bc xxd bzip2 patch procps unzip cpio hostname').split()
 BIN=Path('/usr/lib/llvm-19/bin')
 ROOT=Path('/var/lib/a1-darwin')
 HERE=Path(__file__).resolve()
