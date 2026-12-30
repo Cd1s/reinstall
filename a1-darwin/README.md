@@ -1,8 +1,38 @@
 # A1 · Darwin 内核启动实验
 
-目标是在 Linux 上构建普通 ARM64 XNU，取得真实的内核启动日志，再验证 APFS 测试根和 PID 1。实验使用 QEMU TCG，一颗模拟 Neoverse N1，25 MHz 计时器、GICv3、6 GiB 内存和 UEFI。无需 KVM。它不会替换 Debian、设置 BootNext、访问宿主机引导分区或加载宿主内核模块。不会启动完整 macOS，也不能证明原生 OCI 引导可行。
+目标是在 Linux 上构建普通 ARM64 XNU，取得真实的内核启动日志，再验证 APFS 测试根和 PID 1。实验使用 QEMU TCG，一颗模拟 Neoverse N1，25 MHz 计时器、GICv3、6 GiB 内存和 UEFI。无需 KVM。单独运行 lab.py 不会替换 Debian、设置 BootNext、访问宿主机引导分区或加载宿主内核模块。不会启动完整 macOS，也不能证明原生 OCI 引导可行。
 
-## 运行
+[ARM64 上的隔离构建和两次模拟启动记录](https://github.com/Cd1s/reinstall/actions/runs/52850667650/job/163607215282)包含串口选段和 FAT 回读结果。该测试使用 QEMU 的单核 Neoverse N1 模型，未连接任何 OCI 实例。
+
+## 在已测过的 A1 上准备
+
+只使用经过上一轮 EL1 测试的 4 核 A1，保存本目录的 `trial.py` 到 root 私有目录。在空闲时间以 root 交互运行。优先选择有备份的测试实例。系统盘至少空出 12 GiB，内存至少空出 10 GiB。
+
+```sh
+python3 -I trial.py prepare
+```
+
+`prepare` 读取上一轮 `/var/lib/a1-el1/report.json`、ACPI、PCI、ESP 和启动变量。匹配后将固定版本、校验过 SHA-256 的 lab.py 保存在新建的 /root/a1-build-* 目录，按下文两种 Linux 模式之一执行。没有 Docker 时会提示是否在宿主安装依赖。这一步不设置 BootNext，不复制文件到 ESP，不会重启。完成后会复核 EFI 文件摘要、内嵌 XNUP、串口判定和 FAT 回读结果，并显示 `READY FOR REVIEW` 及构建标识。若断开 SSH，可用它输出的 status 命令查询。重新核对已完成的同一次构建用 `python3 -I trial.py check 构建标识`，标识是 a1-lab- 开头的实际容器名或 systemd。
+
+### 可选的真机实验有失联风险
+
+**目前没有 OCI 原生 XNU 成功的实测证据。不要在业务主机操作。** 此阶段执行本机刚编译的第三方 UEFI 代码，具有完整的客机固件权限。构建摘要只能检出不一致，不能证明第三方代码可信。仅在已经备份、可以丢弃的测试实例上考虑。先验证可通过 OCI 控制台查看串口、重置实例和恢复引导卷。确保能识别原 Debian 启动项。停掉工作负载，避免有其他人在串口操作。不要关闭安全启动。即使模拟测试通过，真实机器也可能在内核定时器启动前挂死。
+
+单独执行 `python3 -I trial.py reboot 构建标识` 后，还需要在本机交互输入含本次镜像摘要前缀的确认词。脚本复查相同构建和启动状态，创建专用 EFI/A1DARWIN 目录、trial.efi、A1LOG.BIN、一次性启动项和 Debian 收集服务，用 BootNext 试一次。它不替换已有引导文件，不主动更改 BootOrder。SSH 将断开。启动失败可能需要手动在 OCI 重置，选择原来的 Debian 启动项或使用备份恢复。不要连续安排新的试跑。
+
+预期内核运行约 30 秒后交还控制权，UEFI 写入上述专用日志文件并复位。Debian 正常启动后运行以下命令。
+
+```sh
+cat /var/lib/a1-darwin-once/report.json
+```
+
+- `not_measured` 表示没有开始记录，`incomplete` 表示未证实按时返回。二者都不能当作内核启动成功。
+- `returned` 表示记录中存在定时器和回到固件的标记。分别检查 darwin_marker、pid1_marker 和 shell_marker，不能由返回标记推断进程启动。报告可能不完整，原始日志仅保留尾部，串口更适合查早期故障。
+- `cleanup=done` 表示已清理临时启动项、EFI 文件、服务及链接。构建目录、报告和诊断日志保留在本机。清理未完成时检查 `efibootmgr -v` 和 `journalctl -u a1-darwin-once --no-pager`，不要删除不认识的选项。若服务未执行，在确认机器已重新引导、ESP 已挂载、服务未在运行且尚无报告后，可执行 `python3 -I /var/lib/a1-darwin-once/collect.py collect`。
+
+真正的 macOS 仍缺少可用的系统用户空间及支持。测试根的 /sbin/launchd 是上游的开源测试程序。此次试跑不会安装桌面系统。
+
+## 只运行隔离的 Linux 实验
 
 保存本目录的 lab.py。在有 Docker 的 Linux 环境，或有 systemd 的 Debian 13 上执行：
 
