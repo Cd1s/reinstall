@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Build plain ARM64 XNU and boot a RAM-only test root under QEMU TCG.
+No EFI installation, no host block devices, no kernel modules. Run from a saved file.
+"""
+import hashlib, json, os, re, secrets, shutil, struct, subprocess, sys, tempfile, time
+from pathlib import Path
+
+PORT='af2c28996adea7dabcc63fe323a8170e1e8b9dd3'
+XNU='ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
+SDK='87295f1333980f7d0d6f69a0c6ba57fa11fe5c6d'
+DEPS=('build-essential ca-certificates git curl python3 perl xz-utils flex bison m4 autoconf automake '
+      'gawk clang-19 lld-19 llvm-19 libncurses-dev zlib1g-dev libssl-dev pkg-config '
+      'qemu-system-arm qemu-efi-aarch64 qemu-system-data qemu-utils dosfstools file').split()
+BIN=Path('/usr/lib/llvm-19/bin')
+ROOT=Path('/var/lib/a1-darwin')
+HERE=Path(__file__).resolve()
+CPU='neoverse-n1,cntfrq=25000000'
+ENV_PATH='/usr/lib/llvm-19/bin:/usr/local/bin:/usr/bin:/bin'
+def require(condition,message):
+    if not condition:
+        raise RuntimeError(message)
+
+def patch_loader(src):
+    needle='uint64_t cntfrq = READ_SYSREG(CNTFRQ_EL0);'
+    require(src.count(needle)==1 and 'A1LAB EL=' not in src,'Unrecognized loader')
+    return src.replace(needle,needle+r'''
+    uint64_t lab_el;
+    __asm__ volatile ("mrs %0, CurrentEL" : "=r" (lab_el));
+    print("A1LAB EL=%u FREQ=%u\n", (unsigned)((lab_el >> 2) & 3), (unsigned)cntfrq);''')
+
+def validate_board(dts):
+    for key,value in [('gic-dist',0x8000000),('gic-redist',0x80a0000),('uart',0x9000000)]:
+        m=re.search(r'^\s*'+key+r'\s*=\s*<(0x[0-9a-fA-F]+)>;',dts,re.M)
+        require(m and int(m[1],16)==value,'Mismatched '+key)
+    require('psci = "hvc";' in dts,'Expected HVC')
+
+def kernel_info(file):
+    data=file.read_bytes()
+    require(len(data)>=32,'Truncated Mach-O')
+    magic,cpu,sub,kind,n,total,_,_=struct.unpack_from('<8I',data)
+    require((magic,cpu,kind)==(0xfeedfacf,0x100000c,2) and (sub&0xffffff) in (0,1),'Expected plain ARM64 MH_EXECUTE')
+    require(0<n<=65536 and 8*n<=total<=min(16<<20,len(data)-32),'Invalid command area')
+    pc=None
+    ranges=[]
+    pos=32
+    for _ in range(n):
+        require(pos+8<=32+total,'Truncated command')
+        cmd,sz=struct.unpack_from('<II',data,pos)
+        require(sz>=8 and sz%8==0 and pos+sz<=32+total,'Invalid command')
+        if cmd==0x19:
+            require(sz>=72,'Short segment')
+            va,vs,off,fs,_,prot,ns=struct.unpack_from('<4Q3I',data,pos+24)
+            require(sz==72+80*ns and fs<=vs and off+fs<=len(data) and va+vs<=1<<64,'Invalid segment')
+            if prot&4: ranges.append((va,fs,off))
+        elif cmd==5:
+            require(sz>=288 and pc is None and struct.unpack_from('<II',data,pos+8)==(6,68),'Bad ARM thread command')
+            pc=struct.unpack_from('<Q',data,pos+272)[0]
+        pos+=sz
+    require(pos==32+total and pc and pc%4==0,'Missing or unaligned kernel entry')
+    offsets=[pc-va+off for va,fs,off in ranges if va<=pc and pc+4<=va+fs]
+    require(len(offsets)==1 and offsets[0]>=32+total,'Entry not in unique executable content')
+    return dict(sha256=hashlib.sha256(data).hexdigest(),bytes=len(data),entry_va=hex(pc),entry_offset=hex(offsets[0]))
+
+def verdict(log,rc):
+    lines=re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]','',log.replace('\r','')).splitlines()
+    signals=[('profile',r'A1LAB EL=1 FREQ=25000000\b'),('jump',r'jumping to [0-9a-fA-F]+'),
+             ('darwin',r'^Darwin Kernel Version [0-9]'),('board',r'^board: qemu-virt\b'),
+             ('root',r'apfs: volume 0 "Root"'),('pid1',r'user space: /sbin/launchd, pid 1\b'),
+             ('shell',r'a shell on the console')]
+    seen={}
+    for k,pattern in signals:
+        seen[k]=next((i for i,s in enumerate(lines) if re.search(pattern,s)),None)
+    panic=any(re.search(r'panic\(|EARLY KERNEL EXCEPTION|THE KERNEL HUNG|Kernel panic',s,re.I) for s in lines)
+    order=list(seen.values())
+    passed=(rc==0 and not panic and None not in order and all(a<b for a,b in zip(order,order[1:])))
+    return dict(mode='QEMU TCG, 1 vCPU, 6 GiB, APFS RAM disk',native_oci=False,macos_desktop=False,
+                milestones={k:i is not None for k,i in seen.items()},panic=panic,runner_exit=rc,
+                darwin_version=lines[seen['darwin']][:180] if seen['darwin'] is not None else None,
+                test_passed=passed)
+
+def run(*args,cwd=None,timeout=1800):
+    subprocess.run([str(a) for a in args],check=True,cwd=cwd,timeout=timeout,stdin=subprocess.DEVNULL)
+
+def fetch(dst,repo,commit,sparse=None):
+    run('git','init','-q',dst)
+    def git(*args):
+        run('git','-C',dst,*args)
+    git('remote','add','origin','https://github.com/'+repo+'.git')
+    if sparse:
+        git('config','remote.origin.promisor','true')
+        git('config','remote.origin.partialclonefilter','blob:none')
+        git('sparse-checkout','set','--cone',sparse)
+    git('fetch','-q','--no-tags','--depth=1',*(['--filter=blob:none'] if sparse else []),'origin',commit)
+    git('checkout','-q','--detach',commit)
+    require(subprocess.check_output(['git','-C',dst,'rev-parse','HEAD'],text=True).strip()==commit,'Unexpected revision')
+
+def build(work):
+    require(os.geteuid()!=0,'Build worker must be unprivileged')
+    os.chdir(work)
+    os.environ.clear()
+    os.environ.update(HOME=str(work),PATH=ENV_PATH,LANG='C.UTF-8',LC_ALL='C.UTF-8',
+        GIT_TERMINAL_PROMPT='0',GIT_CONFIG_NOSYSTEM='1',GIT_AUTHOR_NAME='A1 local build',
+        GIT_AUTHOR_EMAIL='a1@localhost',GIT_COMMITTER_NAME='A1 local build',GIT_COMMITTER_EMAIL='a1@localhost',
+        JOBS='3',XNU_CLANG_DIR=str(BIN),DARWIN_SDK=str(work/'sdks/iPhoneOS16.5.sdk'),
+        XNU_SRC=str(work/'xnu'),XNUDEPS=str(work/'deps'),BUILD_CONFIG='build.config.arm64.llvm',
+        TOOLCHAIN='llvm',XNU_ARCH='arm64',KCONFIG_FRAGMENTS='qemu',QEMU_CPU=CPU,QEMU_MEMORY='6G',
+        QEMU_ACCEL='tcg,tb-size=256',QEMU_GIC='3',QEMU_FIRMWARE='/usr/share/AAVMF/AAVMF_CODE.fd')
+    port=work/'port'
+    kernel=work/'xnu/BUILD/obj/mach.development.bcm2837'
+    serial=work/'serial.log'
+    report=dict(port=PORT,apple_xnu=XNU,sdk=SDK,profile=CPU,test_passed=False,native_oci=False,macos_desktop=False)
+    def step(name):
+        report.update(stage=name)
+        (work/'result.new').write_text(json.dumps(report,indent=2)+'\n')
+        (work/'result.new').replace(work/'result.json')
+        print('A1LAB',name,flush=True)
+    try:
+        step('dependencies')
+        for tool in ['git','clang','lld-link','ld64.lld','llvm-libtool-darwin','gawk','qemu-system-aarch64']:
+            require(shutil.which(tool),'Missing '+tool)
+        require(Path(os.environ['QEMU_FIRMWARE']).is_file(),'Missing AAVMF')
+        require('neoverse-n1' in subprocess.check_output(['qemu-system-aarch64','-cpu','help'],text=True),'Missing N1 model')
+        step('sources')
+        fetch(port,'oosexgang/hakios-xnu-kernel',PORT)
+        require('UPSTREAM_COMMIT='+XNU in (port/'kernel/UPSTREAM').read_text(),'Wrong XNU pin')
+        validate_board((port/'arch/arm64/boot/dts/qemu-virt/soc.dtsi').read_text())
+        src=port/'arch/arm64/boot/src/run.c'
+        src.write_text(patch_loader(src.read_text()))
+        step('loader')
+        run('arch/arm64/boot/build.sh',cwd=port)
+        step('test-root')
+        run('tools/qemu-root.sh',work/'root.img',cwd=port)
+        step('sdk-headers')
+        fetch(work/'sdks','theos/sdks',SDK,'iPhoneOS16.5.sdk')
+        step('kernel')
+        run('kernel/build.sh','-j3',cwd=port,timeout=6600)
+        step('entry')
+        report['kernel']=kernel_info(kernel)
+        step('boot')
+        cmd=['tools/qemu-kernel.sh','--cpus','1','--no-devices','--qemu','-nic none',
+             '--ramdisk',str(work/'root.img'),'--boot-args','rd=md0','--seconds','480',
+             '--until',r'a shell on the console|panic\(|EARLY KERNEL EXCEPTION',
+             '--log',str(serial),str(kernel)]
+        rc=subprocess.run(cmd,cwd=port,timeout=560,stdin=subprocess.DEVNULL).returncode
+        log=serial.read_text(errors='replace') if serial.exists() else ''
+        report.update(verdict(log,rc))
+        step('finished')
+    except Exception as exc:
+        report['error']=str(exc)[:500]
+    (work/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+    print(json.dumps(report,indent=2),flush=True)
+    return 0 if report['test_passed'] else 1
+
+def status_dir():
+    return ROOT/'latest.json'
+
+def worker():
+    work=Path(tempfile.mkdtemp(prefix='run-',dir=ROOT))
+    print('Local build directory:',work,flush=True)
+    status_dir().write_text(json.dumps(dict(run=work.name,stage='starting'))+'\n')
+    with (work/'build.log').open('w') as out:
+        child=subprocess.Popen([sys.executable,'-I',HERE,'_build',work],stdout=out,stderr=subprocess.STDOUT)
+        last=''
+        while child.poll() is None:
+            try:
+                stage=json.loads((work/'result.json').read_text())['stage']
+                if stage!=last:
+                    print('A1LAB',stage,flush=True)
+                    last=stage
+            except (OSError,ValueError,KeyError):
+                pass
+            time.sleep(3)
+        proc=child
+    result=work/'result.json'
+    if result.is_file():
+        data=json.loads(result.read_text())
+        data['run']=work.name
+        status_dir().write_text(json.dumps(data,indent=2)+'\n')
+        print(status_dir().read_text(),flush=True)
+    if not result.exists():
+        status_dir().write_text(json.dumps(dict(run=work.name,error='Worker exited before generating a report',code=proc.returncode))+'\n')
+    if proc.returncode:
+        for p in (work/'build.log',work/'serial.log'):
+            if p.is_file():
+                with p.open('rb') as f:
+                    f.seek(max(0,p.stat().st_size-2400))
+                    print(ascii(f.read().decode(errors='replace')),flush=True)
+    return proc.returncode
+
+def container():
+    require(Path('/.dockerenv').exists() and os.geteuid()==0,'Requires a disposable Docker container')
+    os.environ.update(DEBIAN_FRONTEND='noninteractive')
+    run('apt-get','-o','Acquire::Retries=3','update','-qq')
+    run('apt-get','-o','Acquire::Retries=3','install','--no-install-recommends','-y','-qq',*DEPS)
+    ROOT.mkdir(mode=0o700,exist_ok=False)
+    os.chown(ROOT,65534,65534)
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
+    return worker()
+
+def start():
+    require(sys.platform=='linux','Use a Linux lab host')
+    tag='a1-lab-'+secrets.token_hex(4)
+    if shutil.which('docker') and subprocess.run(['docker','info'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0:
+        data_dir=Path(subprocess.check_output(['docker','info','--format','{{.DockerRootDir}}'],text=True).strip())
+        if data_dir.is_dir():
+            require(shutil.disk_usage(data_dir).free>=12*1024**3,'Allow at least 12 GiB for this lab')
+        print('Isolated Docker build. No host volumes or devices. Keep the container for logs.',flush=True)
+        run('docker','create','--name',tag,'--cpus=3','--memory=10g','--pids-limit=1024',
+            '--security-opt=no-new-privileges','debian:13-slim','/bin/sh','-ec',
+            'apt-get -o Acquire::Retries=3 update -qq && apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends python3 ca-certificates && chmod 644 /lab.py && exec python3 -I /lab.py _container')
+        run('docker','cp',HERE,tag+':/lab.py')
+        run('docker','start',tag)
+        print('Reconnect: docker logs --tail 25 '+tag,flush=True)
+        print('Report: docker cp '+tag+':/var/lib/a1-darwin/latest.json ./'+tag+'.json',flush=True)
+        run('docker','logs','-f','--tail','10',tag,timeout=10800)
+        return int(subprocess.check_output(['docker','wait',tag],text=True))
+    require(os.geteuid()==0 and is_debian13() and Path('/run/systemd/system').is_dir(),
+            'Use Docker or a Debian 13 host with systemd as root')
+    require(shutil.disk_usage('/var/lib').free>=12*1024**3,'Allow at least 12 GiB for this lab')
+    missing=[p for p in DEPS if subprocess.run(['dpkg-query','-W','-f=${db:Status-Status}',p],
+                         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True).stdout!='installed']
+    if missing:
+        print('Docker unavailable. Host packages required:',*missing,flush=True)
+        print('Only continue if you want apt to install dependencies on this host.')
+        require(sys.stdin.isatty() and input('Type INSTALL to open apt for review: ')=='INSTALL','No packages installed')
+        run('apt-get','update')
+        subprocess.run(['apt-get','--no-remove','install','--no-install-recommends',*missing],check=True)
+    require(shutil.disk_usage('/var/lib').free>=12*1024**3,'Need about 12 GiB free for this build')
+    name='a1-darwin'
+    require(subprocess.run(['systemctl','is-active','--quiet',name]).returncode!=0,'Build already running')
+    launcher=Path('/run')/(tag+'.py')
+    with launcher.open('xb') as f: f.write(HERE.read_bytes())
+    launcher.chmod(0o644)
+    options=['DynamicUser=yes','StateDirectory=a1-darwin','StateDirectoryMode=0700','ProtectSystem=strict',
+        'ProtectHome=yes','PrivateTmp=yes','PrivateDevices=yes','ProtectKernelTunables=yes',
+        'ProtectControlGroups=yes','ProtectKernelModules=yes','NoNewPrivileges=yes','CapabilityBoundingSet=',
+        'IPAddressDeny=link-local','UMask=0077','CPUQuota=280%','MemoryMax=10G','TasksMax=1024',
+        'RuntimeMaxSec=10800','Nice=10']
+    job=subprocess.Popen(['systemd-run','--unit='+name,'--collect','--wait',*['--property='+v for v in options],
+        '/usr/bin/python3','-I',str(launcher),'_worker'],stdin=subprocess.DEVNULL)
+    print('Background build started. After reconnecting run: journalctl -u a1-darwin -n 25 --no-pager',flush=True)
+    print('Report: cat /var/lib/a1-darwin/latest.json',flush=True)
+    while job.poll() is None:
+        try:
+            job.wait(timeout=45)
+        except subprocess.TimeoutExpired:
+            subprocess.run(['journalctl','-u',name,'-n','1','--no-pager','-o','cat'])
+    subprocess.run(['journalctl','-u',name,'-n','40','--no-pager','-o','cat'])
+    return job.returncode
+
+def is_debian13():
+    return Path('/etc/debian_version').is_file() and Path('/etc/debian_version').read_text().strip().split('.')[0]=='13'
+
+def main():
+    args=sys.argv[1:]
+    if args==['start']: return start()
+    if args==['status']:
+        if shutil.which('docker'):
+            d=subprocess.run(['docker','ps','-a','--filter','name=^/a1-lab-','--format','{{.Names}}'],stdout=subprocess.PIPE,text=True)
+            tags=[x for x in d.stdout.splitlines() if re.fullmatch(r'a1-lab-[a-f0-9]{8}',x)]
+            if tags:
+                print(tags[0],flush=True)
+                run('docker','logs','--tail','35',tags[0])
+                return 0
+        run('journalctl','-u','a1-darwin','-n','35','--no-pager','-o','cat')
+        return 0
+    if args==['_container']: return container()
+    if args==['_worker'] and os.geteuid()!=0: return worker()
+    if len(args)==2 and args[0]=='_build': return build(Path(args[1]).resolve())
+    if len(args)==2 and args[0]=='analyze':
+        print(json.dumps(verdict(Path(args[1]).read_text(errors='replace'),0),indent=2))
+        return 0
+    print('Usage: python3 -I lab.py start | status | analyze SERIAL_LOG')
+    return 2
+
+if __name__=='__main__':
+    try: sys.exit(main())
+    except (OSError,RuntimeError,subprocess.SubprocessError) as e: sys.exit(str(e))
