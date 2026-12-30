@@ -10,7 +10,8 @@ XNU='ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
 SDK='87295f1333980f7d0d6f69a0c6ba57fa11fe5c6d'
 DEPS=('build-essential ca-certificates git curl python3 perl xz-utils flex bison m4 autoconf automake '
       'gawk clang-19 lld-19 llvm-19 libncurses-dev zlib1g-dev libssl-dev pkg-config '
-      'qemu-system-arm qemu-efi-aarch64 qemu-system-data qemu-utils dosfstools file').split()
+      'qemu-system-arm qemu-efi-aarch64 qemu-system-data qemu-utils dosfstools file '
+      'rsync bc xxd bzip2 patch procps unzip cpio python3-packaging hostname').split()
 BIN=Path('/usr/lib/llvm-19/bin')
 ROOT=Path('/var/lib/a1-darwin')
 HERE=Path(__file__).resolve()
@@ -99,6 +100,7 @@ def build(work):
     os.chdir(work)
     os.environ.clear()
     os.environ.update(HOME=str(work),PATH=ENV_PATH,LANG='C.UTF-8',LC_ALL='C.UTF-8',
+        USER='builder',LOGNAME='builder',SHELL='/bin/bash',TERM='dumb',
         GIT_TERMINAL_PROMPT='0',GIT_CONFIG_NOSYSTEM='1',GIT_AUTHOR_NAME='A1 local build',
         GIT_AUTHOR_EMAIL='a1@localhost',GIT_COMMITTER_NAME='A1 local build',GIT_COMMITTER_EMAIL='a1@localhost',
         JOBS='3',XNU_CLANG_DIR=str(BIN),DARWIN_SDK=str(work/'sdks/iPhoneOS16.5.sdk'),
@@ -180,11 +182,17 @@ def worker():
     if not result.exists():
         status_dir().write_text(json.dumps(dict(run=work.name,error='Worker exited before generating a report',code=proc.returncode))+'\n')
     if proc.returncode:
-        for p in (work/'build.log',work/'serial.log'):
+        for p in (work/'deps/exporthdrs.log',work/'build.log',work/'serial.log'):
             if p.is_file():
                 with p.open('rb') as f:
-                    f.seek(max(0,p.stat().st_size-2400))
-                    print(ascii(f.read().decode(errors='replace')),flush=True)
+                    size=p.stat().st_size
+                    print('Diagnostic:',p.name,size,flush=True)
+                    f.seek(max(0,size-(8<<20)))
+                    chunk=f.read(8<<20).decode(errors='replace')
+                    issues=re.compile(r'error:|not found|No such file|[Ff]ailed|denied|\*\*\*|Error [0-9]|Traceback',re.I)
+                    for line in [s for s in chunk.splitlines() if issues.search(s)][:8]:
+                        print(ascii(line[-500:]),flush=True)
+                    print(ascii(chunk[-4200:]),flush=True)
     return proc.returncode
 
 def container():
