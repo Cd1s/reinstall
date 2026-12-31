@@ -87,6 +87,30 @@ class ReviewTests(unittest.TestCase):
         fixture(self.folder)
         self.assertFalse(review.inspect_trial(self.folder, 'before')['xnu_shell_and_timed_return_in_order'])
 
+    def test_pid_banner_before_sysctl_and_msgbuf_replay(self):
+        # Synthetic split record. Offsets are in the concatenated kernel.log.
+        raw = bytearray(b' ' * (1286 + 19723))
+        for i, marker in [
+                (833, b'A1LAB EL=1 FREQ=25000000\n'),
+                (1220, b'jumping to 4b5814a8\n'),
+                (1240, b'kernel returned: log at 4bd75000, 19723 bytes\n'),
+                (2128, b'user space: /sbin/launchd, pid 1, test'),
+                (2380, b'Darwin Kernel Version 12377.121.6'),
+                (2748, b'a shell on the console: help'),
+                (2879, b'--- loader_return_after expired ---'),
+                (3892, b'Darwin Kernel Version 12377.121.6'),
+                (19068, b'apfs: volume 0 "Root"')]:
+            raw[i:i+len(marker)] = marker
+        def accepted():
+            fixture(self.folder, bytes(raw[1286:]), bytes(raw[:1286]))
+            return review.inspect_trial(self.folder, 'after')['xnu_shell_and_timed_return_in_order']
+        self.assertTrue(accepted())
+        raw[2380] = 0
+        self.assertFalse(accepted(), 'msgbuf replay alone does not establish a live banner')
+        raw[2380] = ord('D')
+        raw[1240] = 0
+        self.assertFalse(accepted(), 'missing EFI return')
+
     def test_mixed_or_damaged_files(self):
         for name, index in [('receipt.bin', 0), ('receipt.bin', 64), ('receipt.bin', 73), ('kernel.log', 123)]:
             fixture(self.folder)

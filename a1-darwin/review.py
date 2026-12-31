@@ -59,11 +59,16 @@ def inspect_trial(folder, current_boot):
     panic = bool(re.search(r'panic\(|kernel panic|early kernel exception|the kernel hung',
                            loader + '\n' + kernel, re.I))
     changed = bool(state.get('boot') and current_boot and current_boot != state['boot'])
+    # The loader and kernel have different buffers. PID 1 prints its own
+    # banner, then kern.version, then the shell prompt. Early console output
+    # may already contain the version. XNU appends its message buffer at
+    # return, so a version found only in that later replay cannot qualify.
+    ordered = (0 <= jump < back and 0 <= pid < shell < timer
+               and darwin is not None and darwin.start() < shell)
     confirmed = (changed and report.get('status') == 'returned' and report.get('phase') == 'returned'
                  and all(report.get(k) is True for k in
                          ('timer_marker', 'return_marker', 'darwin_marker', 'pid1_marker', 'shell_marker'))
-                 and report.get('panic') is False and not panic and 0 <= jump < back
-                 and darwin is not None and darwin.start() < pid < shell < timer)
+                 and report.get('panic') is False and not panic and ordered)
     midr = re.search(r'\bMIDR=(?:0x)?([0-9a-fA-F]{1,16})\b', loader)
     profile = re.search(r'A1LAB EL=([1-3]) FREQ=(\d{1,10})\b', loader)
     return {
