@@ -1,0 +1,36 @@
+name: A1 XNU - isolated PCI NIC
+on:
+  push:
+    branches: [oci-a1-probe]
+    paths: [.github/workflows/a1-pci-net-once.yml]
+permissions: {}
+jobs:
+  test:
+    if: github.repository == 'Cd1s/reinstall' && github.event.before == '35515249b8082c6b1f1f90e6cb1ddf13ea76fc43'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - name: Fetch and verify public test sources
+        run: |
+          base="https://raw.githubusercontent.com/Cd1s/reinstall/$GITHUB_SHA/a1-darwin"
+          mkdir netlab
+          for f in lab.py netlab/run.py netlab/pci_net.inc; do
+            curl --retry 3 -fsSL "$base/$f" -o "$f"
+          done
+          echo 'a12618ca4b4173533ed3eab996c240d0a400d51bc74b234ce6674f6951975c50  lab.py' | sha256sum -c -
+          echo '664dca5309a4c5219c0c27b56f760b568c9649588c43b565cc858db4a5cf87a1  netlab/run.py' | sha256sum -c -
+          echo 'e068ffd27ecc9067fc6f53954f50981381f73f0b9035bd4d28a2d8dca8aa5ea5  netlab/pci_net.inc' | sha256sum -c -
+      - name: Compile XNU and check 256 KiB via a container-local TCP connection
+        run: |
+          token=$(openssl rand -hex 20)
+          echo "::stop-commands::$token"
+          chmod 755 netlab
+          chmod 644 lab.py netlab/*
+          docker create --name netlab --cpus=3 --memory=10g --pids-limit=1024 \
+            --security-opt=no-new-privileges debian:13-slim /bin/sh -ec \
+            'apt-get -o Acquire::Retries=3 update -qq && apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends python3 ca-certificates && exec python3 -I -B /netlab/run.py run'
+          docker cp lab.py netlab:/lab.py
+          docker cp netlab netlab:/netlab
+          docker start -a netlab
+          test "$(docker inspect --format '{{.State.ExitCode}}' netlab)" = 0
+          echo "::$token::"
