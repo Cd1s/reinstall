@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble a separate A1 PCI observer from fixed audited sources.
+"""Assemble a separate A1 PCI observer from fixed, digest-checked sources.
 
 No arguments prepares and tests the build only. It never schedules a reboot.
 `assemble` is an offline development/CI command run from a1-darwin/.
@@ -20,7 +20,7 @@ PINS = {
     'pcicheck/layout.inc': '0621ce46271052efc3fa4c1a5b10f435c8c688bf69f883b799d4997f64e36501',
     'pcicheck/firmware.inc': 'ce9558b2e26b3f6b6ece1d0cafd4bc140b08e13eeac1bac01b12eb6634c1b50b',
     'pcicheck/kernel.inc': '5cc8baa1887f906f2a8fff53c532d3b91b57aafd56d1bb5db453a0a6b3d3c576',
-    'pcicheck/evidence.py': '05ef41c691ffd613433c4ef6c9385a1d8a73a98f16b098812a44a3fdca018304',
+    'pcicheck/evidence.py': '5b220d8d695673e87d0b4b0bce7829eaf80ee77e452287b436408c2309d8fba8',
     'pcicheck/host.py': '497a4ba4e1cb6bfe28cb48ce436e443863580305809629ef2b12e3eaa34b97dc',
 }
 
@@ -92,7 +92,7 @@ def build(work):''')
     lab = one(lab, "        result['receipt']=rec", """        result['receipt']=rec
         observation=pci_result(out.read_bytes())
         result['pci_observation']=observation
-        result['test_passed'] &= observation['xnu_config_matches'] and observation['xnu_bar_read_matches']
+        result['test_passed'] &= observation['pci_observation_passed']
 """)
     lab = one(lab, "if re.search(r'A1LAB |", "if re.search(r'A1RO |A1LAB |")
     # Never drop from Docker into package installation on this host.
@@ -109,8 +109,7 @@ def make_runner(src, lab):
                 + '\n\ndef check(tag):')
     trial = one(trial, '    match_acpi()', '    match_acpi()\n    pci_preflight()')
     trial = one(trial, "    return image,sha,mark", """    observation = pci_result(receipt)
-    require(q.get('pci_observation') == observation and observation['xnu_config_matches']
-            and observation['xnu_bar_read_matches']
+    require(q.get('pci_observation') == observation and observation['pci_observation_passed']
             and b'A1RO %s mcfg=' in image and b'A1RO XNU cmd=' in image,
             'Not a successful read-only PCI observation build')
     return image,sha,mark""")

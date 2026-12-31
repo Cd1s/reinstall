@@ -36,9 +36,19 @@ def pci_result(raw):
     sampled = bool(config and pre['desc'] == 1 and pre['cmd'] & 2 and
                    pre['sample'] == 1 and 2 <= pre['queues'] < 65535 and
                    0 <= pre['state'] < 255 and all(pre[k] == xnu[k] for k in sample))
+    # With PCI_COMMAND_MEMORY clear an MMIO read is not permitted. Require
+    # the precise 'no read' result in all three snapshots in that case.
+    disabled = bool(config and pre['desc'] == 1 and not (pre['cmd'] & 2) and
+                    all(xnu[k] == pre[k] == 0 for k in ('sample', 'queues', 'state')))
+    no_panic = not re.search(r'panic\(|kernel panic|early kernel exception|the kernel hung',
+                             loader + '\n' + kernel, re.I)
+    observed = (owner < 8 and no_panic and (sampled or disabled))
+    why = 'consistent' if sampled else ('memory_disabled' if disabled else 'unverified')
     return dict(efi_before=pre, xnu=xnu, efi_after=post, firmware_open_info_known=owner < 8,
                 firmware_driver_open=bool(owner & 1) if owner < 8 else None,
                 firmware_child_open=bool(owner & 2) if owner < 8 else None,
                 firmware_exclusive_open=bool(owner & 4) if owner < 8 else None,
                 efi_snapshot_matches=stable, xnu_config_matches=config, xnu_bar_read_matches=sampled,
+                bar_read_status=why, pci_observation_passed=observed,
+                firmware_watchdog_accepted='A1RO watchdog=1\n' in loader,
                 network_traffic_tested=False)
