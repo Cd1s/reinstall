@@ -2,7 +2,7 @@
  * Adapter for HakiOS drivers/board/virtio_net.c in the isolated QEMU test.
  * This is one virtual endpoint, no bus scan, hotplug, MSI-X or IOMMU.
  * Uses modern VirtIO PCI common and notification structures (§4.1.4).
- * Never include in the EFI trial. The ECAM address belongs to this test VM.
+ * Never deploy to OCI. The ECAM address belongs to this test VM.
  */
 #define A1_ECAM_FN 0x4010030000ULL  /* segment 0, bus 0, device 6, function 0 */
 #define A1_PAGE 0x4000u
@@ -14,6 +14,7 @@ static vm_offset_t a1_cfg, a1_bar;
 static uint16_t a1_command, a1_selected;
 static uint32_t a1_notify[2];
 static bool a1_claimed;
+extern void loader_log_line(const char *line);
 
 static bool
 a1_layout(vm_offset_t cfg)
@@ -72,9 +73,14 @@ a1_release(void)
 	if (a1_claimed) {
 		if (a1_reset()) {
 			A1_R16(a1_cfg, 4) = a1_command;
-			printf("a1pci: NIC reset and PCI command restored\n");
+			__builtin_arm_dmb(0xf);
+			if (A1_R16(a1_cfg, 4) == a1_command) {
+				loader_log_line("a1pci: NIC reset and PCI command restored\n");
+			} else {
+				loader_log_line("a1pci: PCI command restore failed\n");
+			}
 		} else {
-			printf("a1pci: reset timeout\n");
+			loader_log_line("a1pci: reset timeout\n");
 		}
 		a1_claimed = false;
 	}

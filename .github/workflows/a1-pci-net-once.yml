@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   test:
-    if: github.repository == 'Cd1s/reinstall' && github.event.before == '35515249b8082c6b1f1f90e6cb1ddf13ea76fc43'
+    if: github.repository == 'Cd1s/reinstall' && github.event.before == 'bfeb370e0385b0f352943c66b890a658adf37527'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 35
     steps:
@@ -18,9 +18,9 @@ jobs:
             curl --retry 3 -fsSL "$base/$f" -o "$f"
           done
           echo 'a12618ca4b4173533ed3eab996c240d0a400d51bc74b234ce6674f6951975c50  lab.py' | sha256sum -c -
-          echo '664dca5309a4c5219c0c27b56f760b568c9649588c43b565cc858db4a5cf87a1  netlab/run.py' | sha256sum -c -
-          echo 'e068ffd27ecc9067fc6f53954f50981381f73f0b9035bd4d28a2d8dca8aa5ea5  netlab/pci_net.inc' | sha256sum -c -
-      - name: Compile XNU and check 256 KiB via a container-local TCP connection
+          echo '31ce69b195ce320133cf7fbe6be99df8b37941cb478ef465d2591bd56eaebf8e  netlab/run.py' | sha256sum -c -
+          echo '402291b9bd6e3f0fb2e374cbaa84f40150065cdc077e66e4092c6087af74ef56  netlab/pci_net.inc' | sha256sum -c -
+      - name: Check TCP in XNU, repeat in a 2 GiB EFI window and verify reset in the saved log
         run: |
           token=$(openssl rand -hex 20)
           echo "::stop-commands::$token"

@@ -1,9 +1,10 @@
-"""Isolated QEMU-only, ARM64 PCI network test. Never builds an EFI trial."""
+"""Isolated QEMU-only, ARM64 PCI network test. No host deployment."""
 import hashlib
 import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,10 +49,10 @@ def verify_body(body):
     return len(body) == LENGTH and all(v == i*7 % 251 for i, v in enumerate(body))
 
 
-def local_client():
+def local_client(port, tries=45):
     # Only inside the test container. SLIRP forwards this one local socket.
-    for _ in range(45):
-        conn = http.client.HTTPConnection('127.0.0.1', 18080, timeout=10)
+    for _ in range(tries):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
         try:
             conn.request('GET', '/bytes/' + str(LENGTH), headers={'Connection': 'close'})
             response = conn.getresponse()
@@ -59,14 +60,14 @@ def local_client():
                 data = response.read(LENGTH+1)
                 if not verify_body(data):
                     raise RuntimeError('Unexpected response content')
-                Path('/tmp/netlab-reply').write_bytes(data)
-                return
+                return data
         except (OSError, http.client.HTTPException):
             pass
         finally:
             conn.close()
-        time.sleep(1)
-    raise RuntimeError('No reply from the guest over the isolated PCI network')
+        if tries > 1:
+            time.sleep(1)
+    return None
 
 
 def verdict(log, rc, data):
@@ -79,6 +80,90 @@ def verdict(log, rc, data):
     results['test_passed'] &= all(results[k] for k in
                                   ('pci_id_and_layout', 'attached', 'ip_assigned', 'tcp_pattern_matches'))
     return results
+
+
+def efi_command(work):
+    cmd = lab.standalone_cmd(work)
+    off = cmd.index('-nic')
+    lab.require(cmd[off:off+2] == ['-nic', 'none'], 'Unexpected default NIC')
+    cmd[off:off+2] = PCI.replace(':18080-', ':18081-').split()
+    return cmd
+
+
+def embedded_verdict(log, rc, efi, receipt, data):
+    result = verdict(log, rc, data)
+    checks = lab.standalone_verdict(log, rc, efi['payload_bytes'])
+    result['embedded_and_claimed'] = checks['embedded_and_claimed']
+    result['timer_return'] = checks['timer_return']
+    record = lab.decode_receipt(receipt, efi['payload_sha256'])
+    begin = 80 + record['loader_bytes']
+    # Require reset evidence in the actual saved kernel section, after timeout,
+    # not just an arbitrary line on the serial port or in the message replay.
+    saved = receipt[begin:begin+record['kernel_bytes']].split(b'--- kernel message buffer ---')[0]
+    timer = saved.find(b'--- loader_return_after expired ---')
+    reset = saved.find(b'a1pci: NIC reset and PCI command restored')
+    record['nic_released_after_timeout'] = (0 <= timer < reset and
+        b'a1pci: reset timeout' not in saved and b'a1pci: PCI command restore failed' not in saved)
+    result['receipt'] = record
+    result['test_passed'] &= (checks['test_passed'] and record['phase'] == 'returned'
+                              and record['return_marker'] and record['timer_marker']
+                              and record['darwin_marker'] and record['nic_released_after_timeout']
+                              and 'A1LAB RECEIPT=1' in log and 'A1NET auto' in log)
+    return result
+
+
+def embedded(port, work, kernel):
+    # Rebuild only the test root in this disposable port tree. No terminal input.
+    pid = port/'tools/qemu-init/main.c'
+    banner = r'say("a shell on the console: help lists what it can do\n");'
+    pid.write_text(lab.replace_one(pid.read_text(), banner, banner + r'''
+    char ip[] = "ifconfig en0 10.0.2.15";
+    char server[] = "serve 1";
+    say("A1NET auto\n");
+    run(ip);
+    run(server);
+    say("A1NET server finished\n");'''))
+    lab.run('tools/qemu-root.sh', work/'root.img', cwd=port)
+    # Only this temporary packager accepts the additional NIC arguments.
+    pack = port/'arch/arm64/boot/mkpayload.py'
+    pack.write_text(lab.replace_one(pack.read_text(), 'args = ap.parse_args()', '''
+args = ap.parse_args()
+if args.cmdline != '-v cpus=1 rd=md0 loader_return_after=30':
+    raise SystemExit('Unexpected boot profile')
+args.cmdline += ' virtio_net=1 a1net_test=1'
+'''))
+    efi = lab.build_standalone(port, work, kernel)
+    serial = work/'efi-serial.log'
+    var = Path(os.environ['QEMU_FIRMWARE']).with_name('AAVMF_VARS.fd')
+    shutil.copyfile(var, work/'lab-vars.fd')
+    data = b''
+    rc = 1
+    deadline = time.monotonic() + 160
+    with subprocess.Popen(efi_command(work), stdin=subprocess.DEVNULL) as guest:
+        try:
+            while guest.poll() is None and time.monotonic() < deadline:
+                log = serial.read_text(errors='replace') if serial.exists() else ''
+                if re.search(r'panic\(|EARLY KERNEL EXCEPTION|THE KERNEL HUNG|A1LAB NO RECEIPT FILE', log):
+                    break
+                if 'A1NET auto' in log and not data and 'kernel returned: log at ' not in log:
+                    data = local_client(18081, tries=1) or b''
+                time.sleep(0.25)
+            if guest.poll() is not None:
+                rc = guest.returncode
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+    log = serial.read_text(errors='replace') if serial.exists() else ''
+    for line in log.splitlines():
+        if re.search(r'a1pci:|net: |inet 10|A1NET|A1LAB|kernel returned|phys window|loader_return_after expired', line):
+            print(ascii(line[:200]))
+    out = work/'embedded-receipt.bin'
+    lab.run('mcopy', '-i', work/'esp.fat', '::/EFI/A1DARWIN/A1LOG.BIN', out)
+    result = embedded_verdict(log, rc, efi, out.read_bytes(), data)
+    if not result['test_passed']:
+        print(ascii(log[-2600:]))
+    print(json.dumps({'embedded': result}, indent=2))
+    return 0 if result['test_passed'] else 1
 
 
 def build(work):
@@ -134,13 +219,19 @@ def build(work):
     if not results['test_passed']:
         print(ascii(log[-3400:]))
     print(json.dumps(results, indent=2))
-    return 0 if results['test_passed'] else 1
+    if not results['test_passed']:
+        return 1
+    print('Embedded 2 GiB window with PCI network and timed reset', flush=True)
+    return embedded(p, work, kernel)
 
 
 def main():
     lab.require(HERE == Path('/netlab') and Path('/.dockerenv').exists(), 'Disposable netlab container only')
     if sys.argv[1:] == ['client'] and os.geteuid() == 65534:
-        local_client()
+        data = local_client(18080)
+        lab.require(data is not None, 'No reply from the guest over the isolated PCI network')
+        with Path('/tmp/netlab-reply').open('xb') as out:
+            out.write(data)
         return 0
     lab.require(sys.argv[1:] == ['run'] and os.geteuid() == 0, 'Use the isolated workflow')
     os.environ['DEBIAN_FRONTEND']='noninteractive'
