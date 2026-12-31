@@ -63,18 +63,24 @@ def inspect_trial(folder, current_boot):
     # banner, then kern.version, then the shell prompt. Early console output
     # may already contain the version. XNU appends its message buffer at
     # return, so a version found only in that later replay cannot qualify.
-    ordered = (0 <= jump < back and 0 <= pid < shell < timer
-               and darwin is not None and darwin.start() < shell)
-    confirmed = (changed and report.get('status') == 'returned' and report.get('phase') == 'returned'
-                 and all(report.get(k) is True for k in
-                         ('timer_marker', 'return_marker', 'darwin_marker', 'pid1_marker', 'shell_marker'))
-                 and report.get('panic') is False and not panic and ordered)
+    checks = {
+        'boot_changed': changed,
+        'report_returned': report.get('status') == 'returned' and report.get('phase') == 'returned',
+        'loader_jump_then_return': 0 <= jump < back,
+        'pid1_then_shell_then_timer': 0 <= pid < shell < timer,
+        'version_before_shell': darwin is not None and darwin.start() < shell,
+        'no_panic': report.get('panic') is False and not panic,
+    }
+    for name in ('timer_marker', 'return_marker', 'darwin_marker', 'pid1_marker', 'shell_marker'):
+        checks[name] = report.get(name) is True
+    failed = [key for key, ok in checks.items() if not ok]
     midr = re.search(r'\bMIDR=(?:0x)?([0-9a-fA-F]{1,16})\b', loader)
     profile = re.search(r'A1LAB EL=([1-3]) FREQ=(\d{1,10})\b', loader)
     return {
         'receipt_matches_files': True,
         'boot_changed': changed,
-        'xnu_shell_and_timed_return_in_order': confirmed,
+        'xnu_shell_and_timed_return_in_order': not failed,
+        'failed_trial_checks': failed,
         'efi_digest_prefix': state['digest'][:12],
         'cleanup_done': report.get('cleanup') == 'done',
         'efi_el': int(profile[1]) if profile else None,
@@ -140,6 +146,29 @@ def decode_pci(cfg, device, sizes):
             'four_region_types_seen': set(CAPS.values()) == {r[0] for r in regions}}
 
 
+def compare_netlab(bdf, cfg, resource, entry):
+    """Compare Linux's current config with the polling lab. No address output."""
+    row = resource.splitlines()[4:5]
+    if not row or len(cfg) < 64:
+        raise ValueError('missing BAR4 information')
+    start, end, flags = (int(x, 16) for x in row[0].split())
+    low, high = struct.unpack_from('<II', cfg, 0x20)
+    address = (high << 32) | (low & ~15)
+    expected = sorted([['common', 4, 0, 4096], ['isr', 4, 4096, 4096],
+                       ['device', 4, 8192, 4096], ['notify', 4, 12288, 4096, 4]])
+    checks = {
+        'target_slot': bdf == '0000:00:06.0',
+        'bar4_64bit_mem': (low & 7) == 4 and bool(flags & 0x200),
+        'bar4_16k_aligned': start > 0 and start % 16384 == 0,
+        'bar4_exactly_16k': end - start + 1 == 16384,
+        'pci_and_linux_address_equal': address == start and start > 0,
+        'within_lab_aperture': (0x10000000 <= address < 0x3eff0000 or
+                                0x8000000000 <= address < 0x10000000000),
+        'regions_and_vectors': sorted(entry['regions']) == expected and entry['msix_vectors'] == 6,
+    }
+    return {'linux_layout_matches': all(checks.values()), 'checks': checks}
+
+
 def linux_virtio(root):
     found = {}
     for node in sorted(root.iterdir()):
@@ -155,9 +184,14 @@ def linux_virtio(root):
             continue
         entry = found[node.name] = {'type': VIRTIO[device], 'id': hex(device)}
         try:
-            sizes = bar_sizes(read(node / 'resource', 8192))
+            resource = read(node / 'resource', 8192)
+            sizes = bar_sizes(resource)
             with (node / 'config').open('rb', buffering=0) as f:
-                entry.update(decode_pci(f.read(256), device, sizes))
+                cfg = f.read(256)
+            entry.update(decode_pci(cfg, device, sizes))
+            if device == 0x1041:
+                entry['netlab'] = compare_netlab(node.name, cfg, resource, entry)
+                entry['netlab']['iommu_group_link_seen'] = (node / 'iommu_group').is_symlink()
         except (OSError, ValueError, struct.error):
             entry['layout'] = 'unavailable'
     return found

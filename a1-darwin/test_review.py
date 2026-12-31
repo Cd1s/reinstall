@@ -70,6 +70,7 @@ class ReviewTests(unittest.TestCase):
         before = {p:p.read_bytes() for p in self.folder.iterdir()}
         result = review.inspect_trial(self.folder, 'after')
         self.assertTrue(result['xnu_shell_and_timed_return_in_order'])
+        self.assertEqual(result['failed_trial_checks'], [])
         self.assertTrue(result['ram_root_requested'] and result['apfs_root_seen'])
         self.assertFalse(result['macos_desktop'])
         self.assertEqual((result['user_ram_mb'], result['page_bytes']), (2048, 16384))
@@ -107,9 +108,12 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(accepted())
         raw[2380] = 0
         self.assertFalse(accepted(), 'msgbuf replay alone does not establish a live banner')
+        self.assertEqual(review.inspect_trial(self.folder, 'after')['failed_trial_checks'],
+                         ['version_before_shell'])
         raw[2380] = ord('D')
         raw[1240] = 0
         self.assertFalse(accepted(), 'missing EFI return')
+        self.assertIn('loader_jump_then_return', review.inspect_trial(self.folder, 'after')['failed_trial_checks'])
 
     def test_mixed_or_damaged_files(self):
         for name, index in [('receipt.bin', 0), ('receipt.bin', 64), ('receipt.bin', 73), ('kernel.log', 123)]:
@@ -134,6 +138,34 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 review.decode_pci(bad, 0x1041, {4:16384})
 
+    def test_lab_comparison(self):
+        cfg = pci_config()
+        cfg[0x82] = 5
+        struct.pack_into('<II', cfg, 0x20, 0x2340000c, 0x80)
+        resource = b'0 0 0\n' * 4 + b'8023400000 8023403fff 200\n'
+        layout = review.decode_pci(cfg, 0x1041, review.bar_sizes(resource))
+        slot = '0000:00:06.0'
+        def compare(bdf=slot, data=cfg, row=resource, entry=layout):
+            return review.compare_netlab(bdf, data, row, entry)['linux_layout_matches']
+        self.assertTrue(compare())
+        self.assertFalse(compare(bdf='0000:00:07.0'))
+        self.assertFalse(compare(entry=dict(layout, msix_vectors=7)))
+        self.assertFalse(compare(entry=dict(layout, regions=layout['regions'][:-1])))
+        self.assertFalse(compare(row=resource.replace(b'3fff', b'7fff')))
+        self.assertFalse(compare(row=resource.replace(b'80234', b'80235')))
+        for byte in [0x20, 0x21, 0x24]:
+            bad = cfg.copy()
+            bad[byte] ^= 4
+            self.assertFalse(compare(data=bad))
+        for addr, valid in [(0x10000000, True), (0x10101000, False), (0x3eff0000, False),
+                            (0x40000000, False), (0x8000000000, True), (0x10000000000, False)]:
+            copy = cfg.copy()
+            struct.pack_into('<Q', copy, 0x20, addr | 12)
+            row = b'0 0 0\n' * 4 + f'{addr:x} {addr+16383:x} 200\n'.encode()
+            self.assertEqual(compare(data=copy, row=row), valid, hex(addr))
+        with self.assertRaises(ValueError):
+            compare(row=b'0 0 0\n')
+
     def test_sysfs_view(self):
         target = self.folder / '0000:00:01.0'
         target.mkdir()
@@ -141,9 +173,13 @@ class ReviewTests(unittest.TestCase):
         (target/'device').write_text('0x1041\n')
         (target/'resource').write_text(4*'0 0 0\n'+'dead0000 dead3fff 200\n')
         (target/'config').write_bytes(pci_config())
+        (target/'iommu_group').symlink_to('unrelated-test-group-name')
         result = review.linux_virtio(self.folder)
         self.assertTrue(result[target.name]['four_region_types_seen'])
         self.assertNotIn('dead', json.dumps(result))
+        self.assertNotIn('unrelated-test-group-name', json.dumps(result))
+        self.assertTrue(result[target.name]['netlab']['iommu_group_link_seen'])
+        self.assertFalse(result[target.name]['netlab']['linux_layout_matches'])
         (target/'config').write_bytes(pci_config()[:64])
         self.assertEqual(review.linux_virtio(self.folder)[target.name]['layout'], 'unavailable')
         (target/'device').write_text('0x1050\n')

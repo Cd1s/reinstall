@@ -18,8 +18,10 @@ python3 -I trial.py prepare
 
 运行 `python3 -I -B review.py` 只读复核已有结果。它核对 `/var/lib/a1-darwin-once/` 下的 state.json、report.json、receipt.bin 和 kernel.log，检查启动周期变化和内核日志中的里程碑顺序。它不启动容器，不读写磁盘设备或 EFI 文件，不重启，不联网。只提供字段摘要，不输出完整日志和启动 ID。摘要可帮助检查本次记录的一致性，不能认证固件或证明交互式登录可用。
 
-- `xnu_shell_and_timed_return_in_order` 检查内核版本、PID 1、测试 shell、定时器和返回。值为 false 时先保留记录并核查原因，截断或缺失的日志也可能影响解析。板型名称 qemu-virt 来自该内核使用的板级配置。
-- `linux_pci` 是 Debian 重启后看到的 PCI 布局。只读 Linux sysfs 的 vendor、device、resource 及两个目标型号的前 256 字节配置空间，不访问 BAR 内的设备寄存器。依据 [VirtIO 1.2 第 4.1.4 节](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)，regions 依次给出类型、BAR 索引、相对偏移和字节长度。notify 末尾附乘数。缺少访问权限时可能显示 unavailable。这个字段不代表 XNU 已驱动网卡或硬盘。
+- `xnu_shell_and_timed_return_in_order` 检查内核版本、PID 1、测试 shell、定时器和返回。值为 false 时先保留记录并查看 `failed_trial_checks` 列出的原因，截断或缺失的日志也可能影响解析。板型名称 qemu-virt 来自该内核使用的板级配置。
+- 保存的 kernel.log 按加载器、内核两个缓冲区拼接。加载器的返回行在整个内核段之前。PID 1 可先输出自己的横幅，再读取并打印内核版本，最后进入测试 shell。返回时内核还会追加启动消息，因此 APFS 挂载行可能出现在定时器之后。复核脚本按缓冲区分别判断顺序，单独出现在回放段里的版本号不能通过。
+- `linux_pci` 是 Debian 重启后看到的 PCI 布局。只读取 Linux sysfs 的 vendor、device、resource 和两个目标型号的前 256 字节配置空间，并检查网卡的 iommu_group 链接是否存在。不访问 BAR 内的设备寄存器。依据 [VirtIO 1.2 第 4.1.4 节](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)，regions 依次给出类型、BAR 索引、相对偏移和字节长度。notify 末尾附乘数。缺少访问权限时可能显示 unavailable。这个字段不代表 XNU 已驱动网卡或硬盘。
+- 网卡的 `netlab.linux_layout_matches` 仅比较 Debian 当前的 PCI 布局与[隔离网卡测试](netlab/README.md)的假设。它还检查 BAR4 是否为 64 位内存、大小及对齐是否符合 16 KiB 页、配置地址和 [Linux resource](https://docs.kernel.org/PCI/sysfs-pci.html) 是否一致，以及地址是否在实验范围内。只输出匹配结果。另列的 `iommu_group_link_seen` 只代表是否看到链接，不能确定 DMA 映射模式。两个字段均不能证明 UEFI 启动期间的设备分配。
 
 ### 可选的真机实验有失联风险
 
