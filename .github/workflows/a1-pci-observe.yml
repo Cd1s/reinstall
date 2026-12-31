@@ -1,0 +1,47 @@
+name: A1 XNU PCI observation
+on:
+  push:
+    branches: [oci-a1-probe]
+    paths: [.github/workflows/a1-pci-observe.yml]
+permissions: {}
+jobs:
+  test:
+    if: github.repository == 'Cd1s/reinstall' && github.event.before == 'e138d54b799c29481a520b21ef594e9b39000c8c'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - name: Fetch fixed public test sources and verify their digests
+        run: |
+          base=https://raw.githubusercontent.com/Cd1s/reinstall/$GITHUB_SHA/a1-darwin
+          mkdir pcicheck
+          for f in lab.py trial.py review.py pcicheck/layout.inc pcicheck/firmware.inc pcicheck/kernel.inc pcicheck/evidence.py pcicheck/host.py pcicheck/get.py; do
+            curl --retry 3 -fsSL "$base/$f" -o "$f"
+          done
+          echo 'a12618ca4b4173533ed3eab996c240d0a400d51bc74b234ce6674f6951975c50  lab.py' | sha256sum -c -
+          echo 'be3029148b202fbcce07c17877d54712ee1b549f19b67b8fc7887286c6108f40  trial.py' | sha256sum -c -
+          echo '5e78bd2c9bd1222b0bb598d4f1f4cdb10b582c87abc31b5a0a96f09146a9610a  review.py' | sha256sum -c -
+          echo '0621ce46271052efc3fa4c1a5b10f435c8c688bf69f883b799d4997f64e36501  pcicheck/layout.inc' | sha256sum -c -
+          echo 'ce9558b2e26b3f6b6ece1d0cafd4bc140b08e13eeac1bac01b12eb6634c1b50b  pcicheck/firmware.inc' | sha256sum -c -
+          echo '5cc8baa1887f906f2a8fff53c532d3b91b57aafd56d1bb5db453a0a6b3d3c576  pcicheck/kernel.inc' | sha256sum -c -
+          echo '05ef41c691ffd613433c4ef6c9385a1d8a73a98f16b098812a44a3fdca018304  pcicheck/evidence.py' | sha256sum -c -
+          echo '497a4ba4e1cb6bfe28cb48ce436e443863580305809629ef2b12e3eaa34b97dc  pcicheck/host.py' | sha256sum -c -
+          echo '9a097de3c37760db9a57a6ddac6a8515cd490f26a55fc6797c780fd5ec21b771  pcicheck/get.py' | sha256sum -c -
+          python3 -I -B pcicheck/get.py assemble
+      - name: Compile and boot under TCG with no host bind mounts
+        run: |
+          token=$(openssl rand -hex 20)
+          echo "::stop-commands::$token"
+          python3 -I out/pci_lab.py start
+          echo "::$token::"
+      - name: Read back the exact tested EFI image without any host firmware operations
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess, sys
+          sys.path.insert(0, "out")
+          import pci_run as trial
+          names = subprocess.check_output(['docker','ps','-a','--filter','name=^/a1-lab-','--format','{{.Names}}'],text=True).split()
+          if len(names)!=1:
+              raise SystemExit('Expected one isolated build')
+          image,digest,marker = trial.validated_build(names[0])
+          print('Validated completed ARM64 container, payload, EFI and log',len(image),digest,marker)
+          PY
