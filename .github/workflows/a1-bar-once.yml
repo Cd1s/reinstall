@@ -1,0 +1,53 @@
+name: A1 XNU BAR4 probe
+on:
+  push:
+    branches: [oci-a1-probe]
+    paths: [.github/workflows/a1-bar-once.yml]
+permissions: {}
+jobs:
+  test:
+    if: github.repository == 'Cd1s/reinstall' && github.event.before == '7ea67e82acf04e7d97f92f1b54cd560bef334e37'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - name: Fetch fixed public test sources and verify their digests
+        run: |
+          base=https://raw.githubusercontent.com/Cd1s/reinstall/$GITHUB_SHA/a1-darwin
+          mkdir pcicheck barcheck
+          for f in lab.py trial.py review.py pcicheck/layout.inc pcicheck/firmware.inc pcicheck/kernel.inc pcicheck/evidence.py pcicheck/host.py pcicheck/get.py barcheck/guard.inc barcheck/firmware.inc barcheck/kernel.inc barcheck/evidence.py barcheck/host.py barcheck/get.py; do
+            curl --retry 3 -fsSL "$base/$f" -o "$f"
+          done
+          echo 'a12618ca4b4173533ed3eab996c240d0a400d51bc74b234ce6674f6951975c50  lab.py' | sha256sum -c -
+          echo 'be3029148b202fbcce07c17877d54712ee1b549f19b67b8fc7887286c6108f40  trial.py' | sha256sum -c -
+          echo '5e78bd2c9bd1222b0bb598d4f1f4cdb10b582c87abc31b5a0a96f09146a9610a  review.py' | sha256sum -c -
+          echo '0621ce46271052efc3fa4c1a5b10f435c8c688bf69f883b799d4997f64e36501  pcicheck/layout.inc' | sha256sum -c -
+          echo 'ce9558b2e26b3f6b6ece1d0cafd4bc140b08e13eeac1bac01b12eb6634c1b50b  pcicheck/firmware.inc' | sha256sum -c -
+          echo '5cc8baa1887f906f2a8fff53c532d3b91b57aafd56d1bb5db453a0a6b3d3c576  pcicheck/kernel.inc' | sha256sum -c -
+          echo '5b220d8d695673e87d0b4b0bce7829eaf80ee77e452287b436408c2309d8fba8  pcicheck/evidence.py' | sha256sum -c -
+          echo '497a4ba4e1cb6bfe28cb48ce436e443863580305809629ef2b12e3eaa34b97dc  pcicheck/host.py' | sha256sum -c -
+          echo 'ffa57158db91f411a3e25baafd515d11c172bd6795deee2131deb600c4559308  pcicheck/get.py' | sha256sum -c -
+          echo '120251fc1082f2b1640c2a3e8c5f5cb2405757f39614375d1e6f3be54811f7b0  barcheck/guard.inc' | sha256sum -c -
+          echo '21c0126b61acb5ff65686e80ec7251a24b02f34793aedc632d84ca5c65b2c195  barcheck/firmware.inc' | sha256sum -c -
+          echo 'e6f76fe8e58017fa8029d80688389bc76b49045ea4ea3ee934cfb04fb4a9f6ee  barcheck/kernel.inc' | sha256sum -c -
+          echo 'f5e621d432f43f1d95e2e858d2440ce2efea894210d5e7a6147c1fc24f9d2159  barcheck/evidence.py' | sha256sum -c -
+          echo '56fdc870389faf0a55f13ee74bf5c96c067f82b49646813f69818554613a252b  barcheck/host.py' | sha256sum -c -
+          echo 'd59f2c3860f0707769fccb6cba2506159194926a779df303d04ecd1b98c68631  barcheck/get.py' | sha256sum -c -
+          python3 -I -B barcheck/get.py assemble
+      - name: Compile and boot under TCG with no host bind mounts
+        run: |
+          token=$(openssl rand -hex 20)
+          echo "::stop-commands::$token"
+          python3 -I bar-out/bar_lab.py start
+          echo "::$token::"
+      - name: Read back the exact tested EFI image without any host firmware operations
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess, sys
+          sys.path.insert(0, "bar-out")
+          import bar_run as trial
+          names = subprocess.check_output(['docker','ps','-a','--filter','name=^/a1-lab-','--format','{{.Names}}'],text=True).split()
+          if len(names)!=1:
+              raise SystemExit('Expected one isolated build')
+          image,digest,marker = trial.validated_build(names[0])
+          print('Validated completed ARM64 container, payload, EFI and log',len(image),digest,marker)
+          PY
