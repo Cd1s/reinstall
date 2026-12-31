@@ -23,6 +23,10 @@ python3 -I trial.py prepare
 - `linux_pci` 是 Debian 重启后看到的 PCI 布局。只读取 Linux sysfs 的 vendor、device、resource 和两个目标型号的前 256 字节配置空间，并检查网卡的 iommu_group 链接是否存在。不访问 BAR 内的设备寄存器。依据 [VirtIO 1.2 第 4.1.4 节](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)，regions 依次给出类型、BAR 索引、相对偏移和字节长度。notify 末尾附乘数。缺少访问权限时可能显示 unavailable。这个字段不代表 XNU 已驱动网卡或硬盘。
 - 网卡的 `netlab.linux_layout_matches` 仅比较 Debian 当前的 PCI 布局与[隔离网卡测试](netlab/README.md)的假设。它还检查 BAR4 是否为 64 位内存、大小及对齐是否符合 16 KiB 页、配置地址和 [Linux resource](https://docs.kernel.org/PCI/sysfs-pci.html) 是否一致，以及地址是否在实验范围内。只输出匹配结果。另列的 `iommu_group_link_seen` 只代表是否看到链接，不能确定 DMA 映射模式。两个字段均不能证明 UEFI 启动期间的设备分配。
 
+### 已经验证定时返回后
+
+[网卡只读对照实验](pcicheck/README.md)使用独立的目录和构建。它在 UEFI 交接前、XNU 运行中、UEFI 返回后对照目标 PCI 网卡的状态。原来的 `trial.py` 不包含这项检查。看到 Linux 下的布局匹配时，下一步可以单独准备该实验。请保留之前的全部记录。
+
 ### 可选的真机实验有失联风险
 
 **不要在业务主机操作。** 此阶段执行本机刚编译的第三方 UEFI 代码，具有完整的客机固件权限。构建摘要只能检出不一致，不能证明第三方代码可信。仅在已经备份、可以丢弃的测试实例上考虑。先验证可通过 OCI 控制台查看串口、重置实例和恢复引导卷。确保能识别原 Debian 启动项。停掉工作负载，避免有其他人在串口操作。不要关闭安全启动。即使模拟测试通过，真实机器也可能在内核定时器启动前挂死。

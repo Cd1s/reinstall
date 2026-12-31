@@ -12,7 +12,7 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
-REV = 'oci-a1-probe'
+REV = '824661f77d2c5b46aa496d7380643f472cd7598e'
 PINS = {
     'lab.py': 'a12618ca4b4173533ed3eab996c240d0a400d51bc74b234ce6674f6951975c50',
     'trial.py': 'be3029148b202fbcce07c17877d54712ee1b549f19b67b8fc7887286c6108f40',
