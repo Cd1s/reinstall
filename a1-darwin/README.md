@@ -14,9 +14,16 @@ python3 -I trial.py prepare
 
 `prepare` 读取上一轮 `/var/lib/a1-el1/report.json`、ACPI、PCI、ESP 和启动变量。匹配后将固定版本、校验过 SHA-256 的 lab.py 保存在新建的 /root/a1-build-* 目录，按下文两种 Linux 模式之一执行。没有 Docker 时会提示是否在宿主安装依赖。这一步不设置 BootNext，不复制文件到 ESP，不会重启。完成后会复核 EFI 文件摘要、内嵌 XNUP、串口判定和 FAT 回读结果，并显示 `READY FOR REVIEW` 及构建标识。若断开 SSH，可用它输出的 status 命令查询。重新核对已完成的同一次构建用 `python3 -I trial.py check 构建标识`，标识是 a1-lab- 开头的实际容器名或 systemd。
 
+## 已经完成一次引导后
+
+运行 `python3 -I -B review.py` 只读复核已有结果。它核对 `/var/lib/a1-darwin-once/` 下的 state.json、report.json、receipt.bin 和 kernel.log，检查启动周期变化和内核日志中的里程碑顺序。它不启动容器，不读写磁盘设备或 EFI 文件，不重启，不联网。只提供字段摘要，不输出完整日志和启动 ID。摘要可帮助检查本次记录的一致性，不能认证固件或证明交互式登录可用。
+
+- `xnu_shell_and_timed_return_in_order` 检查内核版本、PID 1、测试 shell、定时器和返回。值为 false 时先保留记录并核查原因，截断或缺失的日志也可能影响解析。板型名称 qemu-virt 来自该内核使用的板级配置。
+- `linux_pci` 是 Debian 重启后看到的 PCI 布局。只读 Linux sysfs 的 vendor、device、resource 及两个目标型号的前 256 字节配置空间，不访问 BAR 内的设备寄存器。依据 [VirtIO 1.2 第 4.1.4 节](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)，regions 依次给出类型、BAR 索引、相对偏移和字节长度。notify 末尾附乘数。缺少访问权限时可能显示 unavailable。这个字段不代表 XNU 已驱动网卡或硬盘。
+
 ### 可选的真机实验有失联风险
 
-**目前没有 OCI 原生 XNU 成功的实测证据。不要在业务主机操作。** 此阶段执行本机刚编译的第三方 UEFI 代码，具有完整的客机固件权限。构建摘要只能检出不一致，不能证明第三方代码可信。仅在已经备份、可以丢弃的测试实例上考虑。先验证可通过 OCI 控制台查看串口、重置实例和恢复引导卷。确保能识别原 Debian 启动项。停掉工作负载，避免有其他人在串口操作。不要关闭安全启动。即使模拟测试通过，真实机器也可能在内核定时器启动前挂死。
+**不要在业务主机操作。** 此阶段执行本机刚编译的第三方 UEFI 代码，具有完整的客机固件权限。构建摘要只能检出不一致，不能证明第三方代码可信。仅在已经备份、可以丢弃的测试实例上考虑。先验证可通过 OCI 控制台查看串口、重置实例和恢复引导卷。确保能识别原 Debian 启动项。停掉工作负载，避免有其他人在串口操作。不要关闭安全启动。即使模拟测试通过，真实机器也可能在内核定时器启动前挂死。
 
 单独执行 `python3 -I trial.py reboot 构建标识` 后，还需要在本机交互输入含本次镜像摘要前缀的确认词。脚本复查相同构建和启动状态，创建专用 EFI/A1DARWIN 目录、trial.efi、A1LOG.BIN、一次性启动项和 Debian 收集服务，用 BootNext 试一次。它不替换已有引导文件，不主动更改 BootOrder。SSH 将断开。启动失败可能需要手动在 OCI 重置，选择原来的 Debian 启动项或使用备份恢复。不要连续安排新的试跑。
 
